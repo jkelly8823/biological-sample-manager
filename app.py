@@ -1,0 +1,902 @@
+import sqlite3
+from pathlib import Path
+from datetime import date, datetime
+from contextlib import contextmanager
+from io import BytesIO
+import pandas as pd
+import streamlit as st
+
+BASE = Path(__file__).resolve().parent
+DB = BASE / "biological_samples.db"
+BACKUPS = BASE / "backups"
+
+st.set_page_config(page_title="Biological Sample Manager", page_icon="🧫", layout="wide")
+
+@contextmanager
+def db():
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+def migrate_mouse_ids(c):
+    mouse_columns=c.execute("PRAGMA table_info(mice)").fetchall()
+    mouse_primary_key=[
+        row["name"] for row in sorted(mouse_columns,key=lambda row:row["pk"])
+        if row["pk"]]
+    sample_columns={row["name"] for row in c.execute("PRAGMA table_info(samples)")}
+    if mouse_primary_key==["mouse_id"] and "mouse_id" in sample_columns and "mouse_key" not in sample_columns:
+        return
+
+    duplicate=c.execute("""SELECT mouse_id FROM mice
+                           GROUP BY mouse_id COLLATE NOCASE HAVING COUNT(*)>1 LIMIT 1""").fetchone()
+    if duplicate:
+        raise sqlite3.IntegrityError(
+            "Cannot restore globally unique mouse IDs while duplicate IDs exist.")
+
+    sample_count=c.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("""CREATE TABLE mice_new(
+        mouse_id TEXT PRIMARY KEY COLLATE NOCASE,
+        study_id TEXT NOT NULL COLLATE NOCASE,
+        strain_group TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(study_id) REFERENCES studies(study_id)
+            ON UPDATE CASCADE ON DELETE RESTRICT)""")
+    c.execute("""INSERT INTO mice_new(mouse_id,study_id,strain_group,notes,created_at)
+                 SELECT mouse_id,study_id,strain_group,notes,created_at FROM mice""")
+    c.execute("""CREATE TABLE samples_new(
+        sample_number INTEGER PRIMARY KEY AUTOINCREMENT,
+        sample_id TEXT NOT NULL UNIQUE,
+        collection_date TEXT NOT NULL,
+        mouse_id TEXT NOT NULL,
+        organ_id INTEGER NOT NULL,
+        fixative_id INTEGER NOT NULL,
+        notes TEXT DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(mouse_id) REFERENCES mice_new(mouse_id)
+            ON UPDATE CASCADE ON DELETE RESTRICT,
+        FOREIGN KEY(organ_id) REFERENCES organs(organ_id) ON DELETE RESTRICT,
+        FOREIGN KEY(fixative_id) REFERENCES fixatives(fixative_id) ON DELETE RESTRICT)""")
+    if "mouse_key" in sample_columns:
+        mouse_join="m.mouse_key=s.mouse_key"
+    elif "study_id" in sample_columns:
+        mouse_join="m.study_id=s.study_id AND m.mouse_id=s.mouse_id"
+    else:
+        mouse_join="m.mouse_id=s.mouse_id"
+    c.execute(f"""INSERT INTO samples_new(
+                      sample_number,sample_id,collection_date,mouse_id,organ_id,
+                      fixative_id,notes,created_at,updated_at)
+                  SELECT s.sample_number,s.sample_id,s.collection_date,m.mouse_id,
+                         s.organ_id,s.fixative_id,s.notes,s.created_at,s.updated_at
+                  FROM samples s JOIN mice m ON {mouse_join}""")
+    migrated_sample_count=c.execute("SELECT COUNT(*) FROM samples_new").fetchone()[0]
+    if migrated_sample_count!=sample_count:
+        raise sqlite3.IntegrityError("Could not migrate all samples to globally unique mouse IDs.")
+    c.execute("DROP TABLE samples")
+    c.execute("DROP TABLE mice")
+    c.execute("ALTER TABLE mice_new RENAME TO mice")
+    c.execute("ALTER TABLE samples_new RENAME TO samples")
+    violations=c.execute("PRAGMA foreign_key_check").fetchall()
+    if violations:
+        raise sqlite3.IntegrityError("Mouse relationship migration failed foreign-key validation.")
+
+def init():
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS studies(
+          study_id TEXT PRIMARY KEY COLLATE NOCASE,
+          study_name TEXT NOT NULL, description TEXT DEFAULT '',
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS mice(
+          mouse_id TEXT PRIMARY KEY COLLATE NOCASE,
+          study_id TEXT NOT NULL COLLATE NOCASE,
+          strain_group TEXT DEFAULT '', notes TEXT DEFAULT '',
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY(study_id) REFERENCES studies(study_id)
+            ON UPDATE CASCADE ON DELETE RESTRICT);
+        CREATE TABLE IF NOT EXISTS organs(
+          organ_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          organ_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          detail TEXT DEFAULT '', notes TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS fixatives(
+          fixative_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          fixative_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          formulation TEXT DEFAULT '', notes TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS samples(
+          sample_number INTEGER PRIMARY KEY AUTOINCREMENT,
+          sample_id TEXT NOT NULL UNIQUE,
+          collection_date TEXT NOT NULL,
+          mouse_id TEXT NOT NULL, organ_id INTEGER NOT NULL,
+          fixative_id INTEGER NOT NULL, notes TEXT DEFAULT '',
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY(mouse_id) REFERENCES mice(mouse_id)
+            ON UPDATE CASCADE ON DELETE RESTRICT,
+          FOREIGN KEY(organ_id) REFERENCES organs(organ_id) ON DELETE RESTRICT,
+          FOREIGN KEY(fixative_id) REFERENCES fixatives(fixative_id) ON DELETE RESTRICT);
+        CREATE TABLE IF NOT EXISTS audit_log(
+          audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_time TEXT DEFAULT CURRENT_TIMESTAMP, action TEXT NOT NULL,
+          entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, details TEXT DEFAULT '');
+        """)
+        migrate_mouse_ids(c)
+        c.execute("CREATE INDEX IF NOT EXISTS ix_sample_date ON samples(collection_date)")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_sample_mouse ON samples(mouse_id)")
+init()
+
+def log(c, action, typ, ident, detail=""):
+    c.execute("INSERT INTO audit_log(action,entity_type,entity_id,details) VALUES(?,?,?,?)",
+              (action,typ,str(ident),detail))
+
+def options(table, idcol, namecol):
+    with db() as c:
+        return [(r[0],r[1]) for r in c.execute(f"SELECT {idcol},{namecol} FROM {table} ORDER BY {namecol}")]
+
+def mouse_options():
+    with db() as c:
+        rows=c.execute("SELECT mouse_id,study_id FROM mice ORDER BY mouse_id").fetchall()
+    return [(row["mouse_id"],row["study_id"]) for row in rows]
+
+def df(sql, args=()):
+    with db() as c:
+        return pd.read_sql_query(sql,c,params=args)
+
+def sample_id(c):
+    r=c.execute("SELECT seq FROM sqlite_sequence WHERE name='samples'").fetchone()
+    return f"SMP-{((r[0] if r else 0)+1):06d}"
+
+def add_sample(dt, mouse_id, organ, fix, notes):
+    with db() as c:
+        m=c.execute("SELECT study_id,mouse_id FROM mice WHERE mouse_id=?",(mouse_id,)).fetchone()
+        if not m: raise ValueError("Mouse does not exist.")
+        sid=sample_id(c)
+        c.execute("""INSERT INTO samples(sample_id,collection_date,mouse_id,organ_id,fixative_id,notes)
+                     VALUES(?,?,?,?,?,?)""",(sid,dt.isoformat(),mouse_id,organ,fix,notes.strip()))
+        log(c,"CREATE","sample",sid,f"mouse={m['mouse_id']}; study={m['study_id']}")
+        return sid
+
+def sample_search(f):
+    q="""SELECT s.sample_id AS 'Sample ID',s.collection_date AS 'Date',
+         st.study_id AS 'Study ID',m.mouse_id AS 'Mouse ID',
+         o.organ_name AS 'Organ',fx.fixative_name AS 'Fixative',
+         s.notes AS 'Notes',s.created_at AS 'Created',s.updated_at AS 'Updated'
+         FROM samples s JOIN mice m ON m.mouse_id=s.mouse_id
+         JOIN studies st ON st.study_id=m.study_id
+         JOIN organs o ON o.organ_id=s.organ_id
+         JOIN fixatives fx ON fx.fixative_id=s.fixative_id WHERE 1=1"""
+    p=[]
+    for key,cond,val in [
+        ("from"," AND s.collection_date>=?",f.get("from")),
+        ("to"," AND s.collection_date<=?",f.get("to"))]:
+        if val not in (None,""): q+=cond; p.append(val.isoformat() if key in ("from","to") else val)
+    for key,col in [
+        ("study","st.study_id"),("mouse","m.mouse_id"),
+        ("organ","o.organ_id"),("fix","fx.fixative_id")]:
+        values=f.get(key)
+        if values is None or values == "":
+            continue
+        if not isinstance(values,(list,tuple,set)): values=[values]
+        if values:
+            q+=f" AND {col} IN ({','.join('?' for _ in values)})"
+            p.extend(values)
+    if f.get("text"):
+        q+=" AND (s.sample_id LIKE ? OR st.study_id LIKE ? OR m.mouse_id LIKE ? OR o.organ_name LIKE ? OR fx.fixative_name LIKE ? OR s.notes LIKE ?)"
+        p += [f"%{f['text']}%"]*6
+    return df(q+" ORDER BY s.sample_id ASC",tuple(p))
+
+def clear_search_filters():
+    for key in ("search_from","search_to"):
+        st.session_state[key] = None
+    for key in ("search_study","search_mouse","search_organ","search_fix"):
+        st.session_state[key] = []
+    st.session_state["search_text"] = ""
+    st.session_state["filters"] = {}
+    key="sample_grid_version"
+    st.session_state[key]=st.session_state.get(key,0)+1
+
+def clear_record_selections():
+    st.session_state["active_record_action"]=None
+    key="sample_grid_version"
+    st.session_state[key]=st.session_state.get(key,0)+1
+    for entity in ("studies","mice","organs","fixatives"):
+        key=f"category_grid_version_{entity}"
+        st.session_state[key]=st.session_state.get(key,0)+1
+    for entity in ("study","mouse","organ","fixative"):
+        st.session_state[f"add_{entity}_form_open"]=False
+
+def clear_category_search(filters_key,widget_defaults,grid_version_key):
+    for widget_key,default in widget_defaults:
+        st.session_state[widget_key]=list(default) if isinstance(default,list) else default
+    st.session_state[filters_key]={"selectors":{},"text":""}
+    st.session_state[grid_version_key]=st.session_state.get(grid_version_key,0)+1
+    st.session_state["active_record_action"]=None
+
+def category_search_controls(frame,entity,selectors,text_columns,show_search=True):
+    filters_key=f"category_filters_{entity}"
+    grid_version_key=f"category_grid_version_{entity}"
+    text_key=f"category_search_text_{entity}"
+    st.session_state.setdefault(filters_key,{"selectors":{},"text":""})
+    st.session_state.setdefault(grid_version_key,0)
+    if not show_search:
+        return frame,st.session_state[grid_version_key]
+    selector_keys={}
+    widget_defaults=[]
+    for label,column,key_suffix in selectors:
+        widget_key=f"category_filter_{entity}_{key_suffix}"
+        selector_keys[column]=widget_key
+        widget_defaults.append((widget_key,[]))
+        st.session_state.setdefault(widget_key,[])
+    widget_defaults.append((text_key,""))
+    st.session_state.setdefault(text_key,"")
+    with st.form(f"category_search_form_{entity}"):
+        input_columns=st.columns(min(3,len(selectors)+1))
+        for index,(label,column,_) in enumerate(selectors):
+            values=frame[column].dropna().drop_duplicates().tolist()
+            input_columns[index].multiselect(label,values,key=selector_keys[column])
+        input_columns[len(selectors)].text_input("Free-text search",key=text_key)
+        search_col,clear_col,_=st.columns([1,1.25,7])
+        search=search_col.form_submit_button(
+            "Search",type="primary",key=f"category_search_button_{entity}")
+        clear_col.form_submit_button(
+            "Clear filters",key=f"category_clear_button_{entity}",
+            on_click=clear_category_search,
+            args=(filters_key,widget_defaults,grid_version_key))
+    if search:
+        st.session_state[filters_key]={
+            "selectors":{
+                column:st.session_state[widget_key]
+                for column,widget_key in selector_keys.items()},
+            "text":st.session_state[text_key].strip()}
+        st.session_state[grid_version_key]+=1
+        st.session_state["active_record_action"]=None
+    filters=st.session_state[filters_key]
+    filtered=frame
+    for column,values in filters["selectors"].items():
+        if values:
+            filtered=filtered[filtered[column].isin(values)]
+    search_text=filters["text"]
+    if search_text:
+        matching_rows=pd.Series(False,index=filtered.index)
+        for column in text_columns:
+            matching_rows|=filtered[column].fillna("").astype(str).str.contains(
+                search_text,case=False,regex=False)
+        filtered=filtered[matching_rows]
+    return filtered.reset_index(drop=True),st.session_state[grid_version_key]
+
+def add_form_is_open(entity,label):
+    state_key=f"add_{entity}_form_open"
+    if not st.session_state.get(state_key,False):
+        if st.button(f"Add {label}",key=f"open_add_{entity}"):
+            st.session_state[state_key]=True
+            st.rerun()
+    return st.session_state.get(state_key,False)
+
+def native_table(frame,key,selectable=True):
+    styles=[
+        {"selector":"th","props":[
+            ("background-color","#F4F7FA"),("color","#31333F"),
+            ("font-weight","600"),("border-right","1px solid #DCE3EA")]},
+        {"selector":"td","props":[
+            ("color","#31333F"),("border-right","1px solid #E6EAF0")]},
+    ]
+    styled=frame.style.set_table_styles(styles)
+    left_aligned_ids=[
+        column for column in ("Study ID","Mouse ID","Sample ID","Organ ID","Fixative ID")
+        if column in frame.columns]
+    if left_aligned_ids:
+        styled=styled.set_properties(subset=left_aligned_ids,**{"text-align":"left"})
+    table_options={
+        "width":"stretch",
+        "height":min(470,150+min(len(frame),8)*40),
+        "hide_index":True,
+        "key":key,
+    }
+    if selectable:
+        table_options.update(on_select="rerun",selection_mode="multi-row")
+    table=st.dataframe(styled,**table_options)
+    if not selectable:
+        return frame.iloc[0:0].copy()
+    return frame.iloc[table.selection.rows].copy()
+
+def delete_category_records(table,id_column,record_ids,entity,blocked_message):
+    try:
+        with db() as c:
+            for record_id in record_ids:
+                if isinstance(id_column,tuple):
+                    where=" AND ".join(f"{column}=?" for column in id_column)
+                    values=tuple(record_id)
+                    entity_id=" — ".join(str(value) for value in record_id)
+                else:
+                    where=f"{id_column}=?"
+                    values=(record_id,)
+                    entity_id=record_id
+                result=c.execute(f"DELETE FROM {table} WHERE {where}",values)
+                if result.rowcount==0:
+                    raise sqlite3.IntegrityError(
+                        f"The selected {entity} {entity_id} no longer exists.")
+                log(c,"DELETE",entity,entity_id,f"{entity.title()} record deleted")
+    except sqlite3.IntegrityError:
+        st.error(blocked_message)
+        return
+    st.session_state["active_record_action"]=None
+    st.success(f"{len(record_ids)} {entity} record(s) deleted.")
+    st.rerun()
+
+def delete_samples(sample_ids):
+    try:
+        with db() as c:
+            for sample_id in sample_ids:
+                deleted=c.execute("DELETE FROM samples WHERE sample_id=?",(sample_id,))
+                if deleted.rowcount==0:
+                    raise sqlite3.IntegrityError(
+                        f"Sample {sample_id} no longer exists.")
+                log(c,"DELETE","sample",sample_id,"Sample record deleted")
+    except sqlite3.IntegrityError as e:
+        st.error(f"Unable to delete selected samples: {e}")
+        return
+    st.session_state["active_record_action"]=None
+    st.success(f"{len(sample_ids)} sample(s) deleted.")
+    st.rerun()
+
+def record_action_buttons(entity,record_ids):
+    action_key="active_record_action"
+    ids=tuple(sorted(str(record_id) for record_id in record_ids))
+    active=st.session_state.get(action_key)
+    if active and active["entity"]==entity and active["ids"]!=ids:
+        st.session_state[action_key]=None
+        active=None
+    if not record_ids:
+        return None
+    selection_key=repr(ids)
+    edit_col,delete_col,_=st.columns([1,1.3,6])
+    edit=edit_col.button("Edit selected",key=f"edit_{entity}_{selection_key}",
+                         disabled=len(record_ids)!=1,use_container_width=True)
+    delete=delete_col.button("Delete selected",key=f"delete_{entity}_{selection_key}",
+                             use_container_width=True)
+    if edit:
+        if active and active["entity"]==entity and active["mode"]=="edit" and active["ids"]==ids:
+            st.session_state[action_key]=None
+        else:
+            st.session_state[action_key]={"entity":entity,"mode":"edit","ids":ids}
+    elif delete:
+        if active and active["entity"]==entity and active["mode"]=="delete" and active["ids"]==ids:
+            st.session_state[action_key]=None
+        else:
+            checkbox_key=f"confirm_delete_checkbox_{entity}_{selection_key}"
+            st.session_state[checkbox_key]=False
+            st.session_state[action_key]={"entity":entity,"mode":"delete","ids":ids}
+    active=st.session_state.get(action_key)
+    if active and active["entity"]==entity and active["ids"]==ids:
+        return active["mode"]
+    return None
+
+def delete_confirmation_dialog(entity,record_ids,message,delete_action):
+    selection_key=repr(tuple(sorted(str(record_id) for record_id in record_ids)))
+    with st.container(border=True):
+        st.warning(message)
+        confirmed=st.checkbox(
+            f"Confirm permanent deletion of {len(record_ids)} selected record(s)",
+            key=f"confirm_delete_checkbox_{entity}_{selection_key}")
+        confirm_col,cancel_col=st.columns(2)
+        confirm=confirm_col.button(
+            "Confirm delete",key=f"confirm_delete_{entity}_{selection_key}",
+            type="primary",disabled=not confirmed,use_container_width=True)
+        cancel=cancel_col.button(
+            "Cancel",key=f"cancel_delete_{entity}_{selection_key}",
+            use_container_width=True)
+    if cancel:
+        st.session_state["active_record_action"]=None
+        st.rerun()
+    if confirm:
+        delete_action()
+
+st.title("🧫 Biological Sample Manager")
+st.caption("Local relational database • Each mouse belongs to one study; sample study is derived through its mouse.")
+with db() as c:
+    metrics=[("Samples",c.execute("SELECT COUNT(*) FROM samples").fetchone()[0]),
+             ("Studies",c.execute("SELECT COUNT(*) FROM studies").fetchone()[0]),
+             ("Mice",c.execute("SELECT COUNT(*) FROM mice").fetchone()[0]),
+             ("Organs",c.execute("SELECT COUNT(*) FROM organs").fetchone()[0]),
+             ("Fixatives",c.execute("SELECT COUNT(*) FROM fixatives").fetchone()[0])]
+cols=st.columns(5)
+for col,(label,val) in zip(cols,metrics): col.metric(label,val)
+
+t_samples,t_studies,t_mice,t_organs,t_fixatives,t_admin=st.tabs(
+    ["Samples","Studies","Mice","Organs","Fixatives","Admin"],
+    key="main_tabs",on_change=clear_record_selections)
+
+with t_samples:
+    sample_mode=st.segmented_control(
+        "View",["Search","Add"],default="Search",key="sample_mode",
+        on_change=clear_record_selections,label_visibility="collapsed",
+        width="stretch")
+    if "filters" not in st.session_state:
+        st.session_state.filters={}
+    if sample_mode=="Add":
+        st.subheader("Submit a biological sample")
+        mice=mouse_options()
+        organs=options("organs","organ_id","organ_name")
+        fixes=options("fixatives","fixative_id","fixative_name")
+        if not mice or not organs or not fixes:
+            st.info("First add at least one study, mouse, organ, and fixative.")
+        else:
+            mm={mouse_id:study_id for mouse_id,study_id in mice}
+            om={label:ident for ident,label in organs}
+            fm={label:ident for ident,label in fixes}
+            with st.form("sample_form",clear_on_submit=True):
+                a,b=st.columns(2)
+                with a:
+                    mouse=st.selectbox("Mouse ID",list(mm))
+                    st.text_input("Associated study (automatic)",mm[mouse],disabled=True)
+                    dt=st.date_input("Collection date",date.today())
+                with b:
+                    organ=st.selectbox("Organ",list(om))
+                    fix=st.selectbox("Fixative",list(fm))
+                    notes=st.text_area("Notes (optional)")
+                go=st.form_submit_button(
+                    "Submit sample",type="primary",use_container_width=True)
+            if go:
+                try:
+                    new=add_sample(dt,mouse,om[organ],fm[fix],notes)
+                    st.success(f"Sample {new} created.")
+                    st.rerun()
+                except Exception as e: st.error(str(e))
+
+    if sample_mode=="Search":
+        st.subheader("Search records")
+        studies=options("studies","study_id","study_id")
+        mice=mouse_options()
+        organs=options("organs","organ_id","organ_name")
+        fixes=options("fixatives","fixative_id","fixative_name")
+        with st.form("search"):
+            a,b,c=st.columns(3)
+            with a:
+                dfrom=st.date_input("Date from",value=None,key="search_from")
+                study=st.multiselect("Study", [x[1] for x in studies],key="search_study")
+            with b:
+                dto=st.date_input("Date to",value=None,key="search_to")
+                mouse=st.multiselect("Mouse", [x[0] for x in mice],key="search_mouse")
+            with c:
+                organ=st.multiselect("Organ", [x[1] for x in organs],key="search_organ")
+                fix=st.multiselect("Fixative", [x[1] for x in fixes],key="search_fix")
+            term=st.text_input("Free-text search",key="search_text")
+            search_col,clear_col,_=st.columns([1,1.25,7])
+            run=search_col.form_submit_button("Search",type="primary",use_container_width=True)
+            clear_col.form_submit_button("Clear filters",on_click=clear_search_filters,
+                                         use_container_width=True)
+        if "filters" not in st.session_state: st.session_state.filters={}
+        if run:
+            st.session_state.filters={
+                "from":dfrom,"to":dto,
+                "study":[x[0] for x in studies if x[1] in study],
+                "mouse":[x[0] for x in mice if x[0] in mouse],
+                "organ":[x[0] for x in organs if x[1] in organ],
+                "fix":[x[0] for x in fixes if x[1] in fix],"text":term.strip()}
+            st.session_state["sample_grid_version"]=(
+                st.session_state.get("sample_grid_version",0)+1)
+    result=sample_search(
+        st.session_state.filters if sample_mode=="Search" else {})
+    count_col,_,csv_col,excel_col=st.columns(
+        [1.5,6,1,1],vertical_alignment="center")
+    with count_col: st.caption(f"{len(result)} matching sample(s)")
+    if not result.empty:
+        with csv_col:
+            st.download_button("Export CSV",result.to_csv(index=False).encode("utf-8-sig"),
+                               "sample_results.csv","text/csv",use_container_width=True)
+        bio=BytesIO()
+        with pd.ExcelWriter(bio,engine="openpyxl") as writer: result.to_excel(writer,index=False)
+        with excel_col:
+            st.download_button("Export Excel",bio.getvalue(),"sample_results.xlsx",
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               use_container_width=True)
+    result=result.reset_index(drop=True)
+    st.caption("Select one sample to edit, or select multiple samples to delete.")
+    selected_rows=native_table(
+        result,f"search_results_table_{st.session_state.get('sample_grid_version',0)}")
+    selected_ids=selected_rows["Sample ID"].tolist()
+    sample_action=record_action_buttons("sample",selected_ids)
+    if sample_action=="delete":
+        delete_confirmation_dialog(
+            "sample",selected_ids,
+            f"Permanently delete {len(selected_ids)} selected sample(s)? This cannot be undone.",
+            lambda:delete_samples(selected_ids))
+    if sample_action=="edit":
+        chosen=selected_ids[0]
+        with db() as c:
+            current=c.execute("SELECT * FROM samples WHERE sample_id=?",(chosen,)).fetchone()
+        if current is None:
+            st.error("The selected sample no longer exists.")
+            st.session_state["active_record_action"]=None
+        else:
+            mice=mouse_options()
+            organs=options("organs","organ_id","organ_name")
+            fixes=options("fixatives","fixative_id","fixative_name")
+            organ_labels={label:ident for ident,label in organs}
+            fixative_labels={label:ident for ident,label in fixes}
+            mouse_ids=[mouse_id for mouse_id,_ in mice]
+            organ_by_id={ident:label for label,ident in organ_labels.items()}
+            fixative_by_id={ident:label for label,ident in fixative_labels.items()}
+            with st.form(f"edit_sample_{chosen}"):
+                a,b=st.columns(2)
+                with a:
+                    edited_date=st.date_input(
+                        "Date",date.fromisoformat(current["collection_date"]),
+                        key=f"sample_date_{chosen}")
+                    edited_mouse=st.selectbox(
+                        "Mouse",mouse_ids,
+                        index=mouse_ids.index(current["mouse_id"]),
+                        key=f"sample_mouse_{chosen}")
+                with b:
+                    edited_organ=st.selectbox(
+                        "Organ",list(organ_labels),
+                        index=list(organ_labels).index(organ_by_id[current["organ_id"]]),
+                        key=f"sample_organ_{chosen}")
+                    edited_fixative=st.selectbox(
+                        "Fixative",list(fixative_labels),
+                        index=list(fixative_labels).index(fixative_by_id[current["fixative_id"]]),
+                        key=f"sample_fixative_{chosen}")
+                edited_notes=st.text_area("Notes",current["notes"] or "",
+                                          key=f"sample_notes_{chosen}")
+                save_col,cancel_col,_=st.columns([1,1,3])
+                save=save_col.form_submit_button("Save changes",use_container_width=True)
+                cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+            if cancel:
+                st.session_state["active_record_action"]=None
+                st.rerun()
+            if save:
+                with db() as c:
+                    c.execute("""UPDATE samples SET collection_date=?,mouse_id=?,organ_id=?,fixative_id=?,
+                                  notes=?,updated_at=CURRENT_TIMESTAMP WHERE sample_id=?""",
+                              (edited_date.isoformat(),edited_mouse,
+                               organ_labels[edited_organ],fixative_labels[edited_fixative],
+                               edited_notes.strip(),chosen))
+                    log(c,"UPDATE","sample",chosen,
+                        f"mouse={edited_mouse}; study={dict(mice)[edited_mouse]}; "
+                        f"organ={edited_organ}; fixative={edited_fixative}")
+                st.session_state["active_record_action"]=None
+                st.success("Sample updated.")
+                st.rerun()
+
+ts,tm,to,tf=t_studies,t_mice,t_organs,t_fixatives
+with ts:
+    mode=st.segmented_control(
+        "View",["Search","Add"],default="Search",key="studies_mode",
+        on_change=clear_record_selections,label_visibility="collapsed",
+        width="stretch")
+    if mode=="Add" and add_form_is_open("study","study"):
+        with st.form("new_study",clear_on_submit=True):
+            a,b=st.columns(2)
+            sid=a.text_input("Study ID *"); sname=b.text_input("Study name *")
+            desc=st.text_area("Description / PI")
+            save_col,cancel_col,_=st.columns([1,1,3])
+            save=save_col.form_submit_button("Save study",use_container_width=True)
+            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+        if cancel:
+            st.session_state["add_study_form_open"]=False
+            st.rerun()
+        if save:
+            try:
+                if not sid.strip() or not sname.strip(): raise ValueError("Study ID and name are required.")
+                with db() as c:
+                    c.execute("INSERT INTO studies(study_id,study_name,description) VALUES(?,?,?)",(sid.strip(),sname.strip(),desc.strip()))
+                    log(c,"CREATE","study",sid,sname)
+                st.session_state["add_study_form_open"]=False
+                st.success("Study added."); st.rerun()
+            except sqlite3.IntegrityError: st.error("Study ID already exists.")
+            except Exception as e: st.error(str(e))
+    study_frame=df("""SELECT study_id AS 'Study ID',study_name AS 'Study Name',
+                      description AS Description FROM studies ORDER BY study_id ASC""")
+    study_frame,grid_version=category_search_controls(
+        study_frame,"studies",[("Study ID","Study ID","study_id")],
+        ["Study ID","Study Name","Description"],show_search=mode=="Search")
+    st.caption(
+        f"{len(study_frame)} matching studies. Select one row to edit or multiple rows to delete.")
+    selected_rows=native_table(study_frame,f"manage_studies_{grid_version}")
+    selected=selected_rows.iloc[0] if len(selected_rows)==1 else None
+    selected_ids=selected_rows["Study ID"].tolist()
+    action=record_action_buttons("study",selected_ids)
+    if action=="delete":
+        delete_confirmation_dialog(
+            "study",selected_ids,
+            f"Permanently delete {len(selected_ids)} selected study record(s)? This cannot be undone. "
+            "Deletion is blocked if any selected study has mice.",
+            lambda:delete_category_records(
+                "studies","study_id",selected_ids,"study",
+                "Cannot delete: some selected studies are referenced by mice."))
+    if selected is not None and action=="edit":
+        study_id=selected["Study ID"]
+        with st.form(f"edit_study_{study_id}"):
+            new_study_id=st.text_input("Study ID *",study_id,key=f"edit_study_id_{study_id}")
+            new_study_name=st.text_input("Study name *",selected["Study Name"],
+                                         key=f"edit_study_name_{study_id}")
+            new_description=st.text_area("Description / PI",selected["Description"] or "",
+                                         key=f"edit_study_description_{study_id}")
+            save_col,cancel_col,_=st.columns([1,1,3])
+            save=save_col.form_submit_button("Save study",use_container_width=True)
+            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+        if cancel:
+            st.session_state["active_record_action"]=None
+            st.rerun()
+        if save:
+            if not new_study_id.strip() or not new_study_name.strip():
+                st.error("Study ID and name are required.")
+            else:
+                try:
+                    with db() as c:
+                        c.execute("UPDATE studies SET study_id=?,study_name=?,description=? WHERE study_id=?",
+                                  (new_study_id.strip(),new_study_name.strip(),
+                                   new_description.strip(),study_id))
+                        log(c,"UPDATE","study",study_id,
+                            f"study_id={new_study_id.strip()}; study_name={new_study_name.strip()}")
+                    st.session_state["active_record_action"]=None
+                    st.success("Study updated.")
+                    st.rerun()
+                except sqlite3.IntegrityError:
+                    st.error("Study ID already exists.")
+with tm:
+    mode=st.segmented_control(
+        "View",["Search","Add"],default="Search",key="mice_mode",
+        on_change=clear_record_selections,label_visibility="collapsed",
+        width="stretch")
+    studies=options("studies","study_id","study_id")
+    if not studies: st.info("Add a study first.")
+    else:
+        if mode=="Add" and add_form_is_open("mouse","mouse"):
+            with st.form("new_mouse",clear_on_submit=True):
+                a,b=st.columns(2)
+                mid=a.text_input("Mouse ID *"); study=b.selectbox("Study *",[x[1] for x in studies])
+                strain=a.text_input("Strain / group"); note=b.text_area("Notes")
+                save_col,cancel_col,_=st.columns([1,1,3])
+                save=save_col.form_submit_button("Save mouse",use_container_width=True)
+                cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+            if cancel:
+                st.session_state["add_mouse_form_open"]=False
+                st.rerun()
+            if save:
+                try:
+                    if not mid.strip(): raise ValueError("Mouse ID is required.")
+                    with db() as c:
+                        c.execute("INSERT INTO mice(mouse_id,study_id,strain_group,notes) VALUES(?,?,?,?)",
+                                  (mid.strip(),study,strain,note))
+                        log(c,"CREATE","mouse",f"{study} — {mid.strip()}",
+                            f"mouse_id={mid.strip()}; study={study}")
+                    st.session_state["add_mouse_form_open"]=False
+                    st.success(f"Mouse linked to {study}."); st.rerun()
+                except sqlite3.IntegrityError:
+                    st.error("Mouse ID already exists or the study is invalid.")
+                except Exception as e: st.error(str(e))
+    mouse_frame=df("""SELECT m.mouse_id AS 'Mouse ID',m.study_id AS 'Study ID',
+                      s.study_name AS 'Study Name',m.strain_group AS 'Strain / Group',m.notes AS Notes
+                      FROM mice m JOIN studies s ON s.study_id=m.study_id
+                      ORDER BY m.mouse_id ASC""")
+    mouse_frame,grid_version=category_search_controls(
+        mouse_frame,"mice",
+        [("Study ID","Study ID","study_id"),("Mouse ID","Mouse ID","mouse_id")],
+        ["Mouse ID","Study ID","Study Name","Strain / Group","Notes"],
+        show_search=mode=="Search")
+    st.caption(
+        f"{len(mouse_frame)} matching mice. Select one row to edit or multiple rows to delete.")
+    selected_rows=native_table(mouse_frame,f"manage_mice_{grid_version}")
+    selected=selected_rows.iloc[0] if len(selected_rows)==1 else None
+    selected_ids=selected_rows["Mouse ID"].tolist()
+    action=record_action_buttons("mouse",selected_ids)
+    if action=="delete":
+        delete_confirmation_dialog(
+            "mouse",selected_ids,
+            f"Permanently delete {len(selected_ids)} selected mouse record(s)? This cannot be undone. "
+            "Deletion is blocked if any selected mouse has samples.",
+            lambda:delete_category_records(
+                "mice","mouse_id",selected_ids,"mouse",
+                "Cannot delete: some selected mice are referenced by samples."))
+    if selected is not None and action=="edit":
+        mouse_id=selected["Mouse ID"]
+        study_id=selected["Study ID"]
+        study_choices=[x[1] for x in options("studies","study_id","study_id")]
+        with st.form(f"edit_mouse_{mouse_id}"):
+            new_mouse_id=st.text_input(
+                "Mouse ID *",mouse_id,key=f"edit_mouse_id_{mouse_id}")
+            new_study=st.selectbox("Study *",study_choices,
+                                   index=study_choices.index(study_id),
+                                   key=f"edit_mouse_study_{mouse_id}")
+            new_strain=st.text_input("Strain / group",selected["Strain / Group"] or "",
+                                     key=f"edit_mouse_strain_{mouse_id}")
+            new_notes=st.text_area("Notes",selected["Notes"] or "",
+                                   key=f"edit_mouse_notes_{mouse_id}")
+            save_col,cancel_col,_=st.columns([1,1,3])
+            save=save_col.form_submit_button("Save mouse",use_container_width=True)
+            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+        if cancel:
+            st.session_state["active_record_action"]=None
+            st.rerun()
+        if save:
+            if not new_mouse_id.strip():
+                st.error("Mouse ID is required.")
+            else:
+                try:
+                    with db() as c:
+                        c.execute("""UPDATE mice SET mouse_id=?,study_id=?,strain_group=?,notes=?
+                                     WHERE mouse_id=?""",
+                                  (new_mouse_id.strip(),new_study,new_strain.strip(),
+                                   new_notes.strip(),mouse_id))
+                        log(c,"UPDATE","mouse",mouse_id,
+                            f"mouse_id={new_mouse_id.strip()}; study={new_study}")
+                    st.session_state["active_record_action"]=None
+                    st.success("Mouse updated.")
+                    st.rerun()
+                except sqlite3.IntegrityError:
+                    st.error("Mouse ID already exists or the study is invalid.")
+with to:
+    mode=st.segmented_control(
+        "View",["Search","Add"],default="Search",key="organs_mode",
+        on_change=clear_record_selections,label_visibility="collapsed",
+        width="stretch")
+    if mode=="Add" and add_form_is_open("organ","organ"):
+        with st.form("new_organ",clear_on_submit=True):
+            name=st.text_input("Organ name *"); detail=st.text_input("Anatomical detail"); note=st.text_area("Notes")
+            save_col,cancel_col,_=st.columns([1,1,3])
+            save=save_col.form_submit_button("Save organ",use_container_width=True)
+            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+        if cancel:
+            st.session_state["add_organ_form_open"]=False
+            st.rerun()
+        if save:
+            try:
+                if not name.strip(): raise ValueError("Organ name is required.")
+                with db() as c:
+                    c.execute("INSERT INTO organs(organ_name,detail,notes) VALUES(?,?,?)",(name.strip(),detail,note))
+                    log(c,"CREATE","organ",name,detail)
+                st.session_state["add_organ_form_open"]=False
+                st.success("Organ added."); st.rerun()
+            except sqlite3.IntegrityError: st.error("Organ already exists.")
+            except Exception as e: st.error(str(e))
+    odf=df("""SELECT organ_id AS 'Organ ID',organ_name AS Organ,detail AS Detail,
+               notes AS Notes FROM organs ORDER BY organ_id ASC""")
+    odf,grid_version=category_search_controls(
+        odf,"organs",[("Organ ID","Organ ID","organ_id")],
+        ["Organ ID","Organ","Detail","Notes"],show_search=mode=="Search")
+    st.caption(
+        f"{len(odf)} matching organs. Select one row to edit or multiple rows to delete.")
+    selected_rows=native_table(odf,f"manage_organs_{grid_version}")
+    selected=selected_rows.iloc[0] if len(selected_rows)==1 else None
+    selected_ids=[int(value) for value in selected_rows["Organ ID"].tolist()]
+    action=record_action_buttons("organ",selected_ids)
+    if action=="delete":
+        delete_confirmation_dialog(
+            "organ",selected_ids,
+            f"Permanently delete {len(selected_ids)} selected organ record(s)? This cannot be undone. "
+            "Deletion is blocked if any selected organ has samples.",
+            lambda:delete_category_records(
+                "organs","organ_id",selected_ids,"organ",
+                "Cannot delete: some selected organs are referenced by samples."))
+    if selected is not None and action=="edit":
+        organ_id=int(selected["Organ ID"])
+        with st.form(f"edit_organ_{organ_id}"):
+            new_name=st.text_input("Organ name *",selected["Organ"],
+                                   key=f"edit_organ_name_{organ_id}")
+            new_detail=st.text_input("Anatomical detail",selected["Detail"] or "",
+                                     key=f"edit_organ_detail_{organ_id}")
+            new_notes=st.text_area("Notes",selected["Notes"] or "",
+                                   key=f"edit_organ_notes_{organ_id}")
+            save_col,cancel_col,_=st.columns([1,1,3])
+            save=save_col.form_submit_button("Save organ",use_container_width=True)
+            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+        if cancel:
+            st.session_state["active_record_action"]=None
+            st.rerun()
+        if save:
+            if not new_name.strip():
+                st.error("Organ name is required.")
+            else:
+                try:
+                    with db() as c:
+                        c.execute("UPDATE organs SET organ_name=?,detail=?,notes=? WHERE organ_id=?",
+                                  (new_name.strip(),new_detail.strip(),new_notes.strip(),organ_id))
+                        log(c,"UPDATE","organ",organ_id,
+                            f"organ_name={new_name.strip()}; detail={new_detail.strip()}")
+                    st.session_state["active_record_action"]=None
+                    st.success("Organ updated.")
+                    st.rerun()
+                except sqlite3.IntegrityError:
+                    st.error("Organ already exists.")
+with tf:
+    mode=st.segmented_control(
+        "View",["Search","Add"],default="Search",key="fixatives_mode",
+        on_change=clear_record_selections,label_visibility="collapsed",
+        width="stretch")
+    if mode=="Add" and add_form_is_open("fixative","fixative"):
+        with st.form("new_fix",clear_on_submit=True):
+            name=st.text_input("Fixative name *"); formulation=st.text_input("Concentration / formulation"); note=st.text_area("Notes")
+            save_col,cancel_col,_=st.columns([1,1,3])
+            save=save_col.form_submit_button("Save fixative",use_container_width=True)
+            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+        if cancel:
+            st.session_state["add_fixative_form_open"]=False
+            st.rerun()
+        if save:
+            try:
+                if not name.strip(): raise ValueError("Fixative name is required.")
+                with db() as c:
+                    c.execute("INSERT INTO fixatives(fixative_name,formulation,notes) VALUES(?,?,?)",(name.strip(),formulation,note))
+                    log(c,"CREATE","fixative",name,formulation)
+                st.session_state["add_fixative_form_open"]=False
+                st.success("Fixative added."); st.rerun()
+            except sqlite3.IntegrityError: st.error("Fixative already exists.")
+            except Exception as e: st.error(str(e))
+    fdf=df("""SELECT fixative_id AS 'Fixative ID',fixative_name AS Fixative,
+               formulation AS Formulation,notes AS Notes FROM fixatives
+               ORDER BY fixative_id ASC""")
+    fdf,grid_version=category_search_controls(
+        fdf,"fixatives",[("Fixative ID","Fixative ID","fixative_id")],
+        ["Fixative ID","Fixative","Formulation","Notes"],show_search=mode=="Search")
+    st.caption(
+        f"{len(fdf)} matching fixatives. Select one row to edit or multiple rows to delete.")
+    selected_rows=native_table(fdf,f"manage_fixatives_{grid_version}")
+    selected=selected_rows.iloc[0] if len(selected_rows)==1 else None
+    selected_ids=[int(value) for value in selected_rows["Fixative ID"].tolist()]
+    action=record_action_buttons("fixative",selected_ids)
+    if action=="delete":
+        delete_confirmation_dialog(
+            "fixative",selected_ids,
+            f"Permanently delete {len(selected_ids)} selected fixative record(s)? This cannot be undone. "
+            "Deletion is blocked if any selected fixative has samples.",
+            lambda:delete_category_records(
+                "fixatives","fixative_id",selected_ids,"fixative",
+                "Cannot delete: some selected fixatives are referenced by samples."))
+    if selected is not None and action=="edit":
+        fixative_id=int(selected["Fixative ID"])
+        with st.form(f"edit_fixative_{fixative_id}"):
+            new_name=st.text_input("Fixative name *",selected["Fixative"],
+                                   key=f"edit_fixative_name_{fixative_id}")
+            new_formulation=st.text_input("Concentration / formulation",
+                                          selected["Formulation"] or "",
+                                          key=f"edit_fixative_formulation_{fixative_id}")
+            new_notes=st.text_area("Notes",selected["Notes"] or "",
+                                   key=f"edit_fixative_notes_{fixative_id}")
+            save_col,cancel_col,_=st.columns([1,1,3])
+            save=save_col.form_submit_button("Save fixative",use_container_width=True)
+            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+        if cancel:
+            st.session_state["active_record_action"]=None
+            st.rerun()
+        if save:
+            if not new_name.strip():
+                st.error("Fixative name is required.")
+            else:
+                try:
+                    with db() as c:
+                        c.execute("UPDATE fixatives SET fixative_name=?,formulation=?,notes=? WHERE fixative_id=?",
+                                  (new_name.strip(),new_formulation.strip(),new_notes.strip(),fixative_id))
+                        log(c,"UPDATE","fixative",fixative_id,
+                            f"fixative_name={new_name.strip()}; formulation={new_formulation.strip()}")
+                    st.session_state["active_record_action"]=None
+                    st.success("Fixative updated.")
+                    st.rerun()
+                except sqlite3.IntegrityError:
+                    st.error("Fixative already exists.")
+
+with t_admin:
+    st.subheader("Audit log")
+    audit_frame=df("""SELECT event_time AS Timestamp,action AS Action,
+                      entity_type AS Type,entity_id AS ID,details AS Details
+                      FROM audit_log ORDER BY event_time DESC,audit_id DESC LIMIT 1000""")
+    native_table(audit_frame,"audit_log",selectable=False)
+    st.divider()
+    if st.button("Create database backup"):
+        BACKUPS.mkdir(exist_ok=True)
+        path=BACKUPS/f"biological_samples_{datetime.now():%Y%m%d_%H%M%S}.db"
+        with sqlite3.connect(DB) as src,sqlite3.connect(path) as dest: src.backup(dest)
+        st.success(f"Backup created: {path.name}")
+        st.download_button("Download backup",path.read_bytes(),path.name,"application/octet-stream")
+
+st.divider()
+st.caption("Single-user local starter application. Database: biological_samples.db. Keep backups. Not validated for GLP/GMP/21 CFR Part 11.")
