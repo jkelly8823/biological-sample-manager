@@ -15,24 +15,24 @@ st.set_page_config(page_title="Biological Sample Manager", page_icon="🧫", lay
 st.markdown("""
 <style>
 :root {
-  --bsm-ink: #17211f;
-  --bsm-muted: #63706c;
-  --bsm-line: #dfe7e3;
-  --bsm-surface: #ffffff;
-  --bsm-subtle: #f4f7f5;
-  --bsm-accent: #2f6758;
-  --bsm-accent-soft: #eaf2ef;
-  --bsm-danger: #a84c42;
+  --bsm-ink: CanvasText;
+  --bsm-muted: color-mix(in srgb, CanvasText 64%, Canvas);
+  --bsm-line: color-mix(in srgb, CanvasText 17%, Canvas);
+  --bsm-surface: color-mix(in srgb, CanvasText 4%, Canvas);
+  --bsm-subtle: color-mix(in srgb, CanvasText 8%, Canvas);
+  --bsm-accent: color-mix(in srgb, CanvasText 30%, #2f6758);
+  --bsm-accent-soft: color-mix(in srgb, var(--bsm-accent) 14%, Canvas);
+  --bsm-danger: color-mix(in srgb, CanvasText 30%, #a84c42);
 }
 
 .stApp {
-  background: #f7f9f8;
+  background: transparent;
   color: var(--bsm-ink);
 }
 
 header[data-testid="stHeader"] {
   position: relative;
-  background: #f7f9f8;
+  background: transparent;
   box-shadow: none;
 }
 
@@ -101,7 +101,7 @@ main[data-testid="stMain"] {
   height: 7px;
   border-radius: 50%;
   background: #56a084;
-  box-shadow: 0 0 0 3px #edf6f1;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #56a084 16%, Canvas);
 }
 
 [data-testid="stMetric"] {
@@ -109,7 +109,7 @@ main[data-testid="stMain"] {
   border: 1px solid var(--bsm-line);
   border-radius: 12px;
   background: var(--bsm-surface);
-  box-shadow: 0 1px 2px rgba(23, 33, 31, 0.025);
+  box-shadow: 0 1px 2px color-mix(in srgb, CanvasText 4%, transparent);
 }
 
 [data-testid="stMetricLabel"] {
@@ -127,12 +127,12 @@ main[data-testid="stMain"] {
   letter-spacing: -0.03em;
 }
 
-[data-baseweb="tab-list"] {
+[role="tablist"] {
   gap: 0.2rem;
   border-bottom: 1px solid var(--bsm-line);
 }
 
-[data-baseweb="tab"] {
+[role="tab"] {
   height: 3.15rem;
   padding: 0 0.85rem;
   color: var(--bsm-muted);
@@ -140,14 +140,20 @@ main[data-testid="stMain"] {
   font-weight: 650;
 }
 
-[data-baseweb="tab"]:hover {
+[role="tab"]:hover {
   color: var(--bsm-accent);
   background: transparent;
 }
 
-[aria-selected="true"][data-baseweb="tab"] {
+[role="tab"][aria-selected="true"] {
   color: var(--bsm-accent);
   border-bottom-color: var(--bsm-accent) !important;
+}
+
+[role="radio"][data-variant="segmented_control"][aria-checked="true"] {
+  border-color: var(--bsm-accent) !important;
+  background: var(--bsm-accent-soft) !important;
+  color: var(--bsm-accent) !important;
 }
 
 [data-testid="stSegmentedControl"] {
@@ -160,7 +166,7 @@ main[data-testid="stMain"] {
   border: 1px solid var(--bsm-line);
   border-radius: 12px;
   background: var(--bsm-surface);
-  box-shadow: 0 1px 2px rgba(23, 33, 31, 0.025);
+  box-shadow: 0 1px 2px color-mix(in srgb, CanvasText 4%, transparent);
 }
 
 [data-testid="stForm"] [data-testid="stFormSubmitButton"] {
@@ -189,15 +195,15 @@ div[data-testid="stMultiSelect"] > div {
 
 .stButton > button:hover,
 .stFormSubmitButton > button:hover {
-  border-color: #bac9c2;
+  border-color: var(--bsm-muted);
   transform: translateY(-1px);
 }
 
-.stButton > button[kind="primary"],
-.stFormSubmitButton > button[kind="primary"] {
+.stButton > button[kind^="primary"],
+.stFormSubmitButton > button[kind^="primary"] {
   border-color: var(--bsm-accent);
   background: var(--bsm-accent);
-  color: #ffffff;
+  color: Canvas;
 }
 
 [data-testid="stDataFrame"] {
@@ -609,10 +615,10 @@ def native_table(frame,key,selectable=True):
         return frame.iloc[0:0].copy()
     styles=[
         {"selector":"th","props":[
-            ("background-color","#F4F7FA"),("color","#31333F"),
-            ("font-weight","600"),("border-right","1px solid #DCE3EA")]},
+            ("background-color","var(--bsm-subtle)"),("color","var(--bsm-ink)"),
+            ("font-weight","600"),("border-right","1px solid var(--bsm-line)")]},
         {"selector":"td","props":[
-            ("color","#31333F"),("border-right","1px solid #E6EAF0")]},
+            ("color","var(--bsm-ink)"),("border-right","1px solid var(--bsm-line)")]},
     ]
     styled=frame.style.set_table_styles(styles)
     left_aligned_ids=[
