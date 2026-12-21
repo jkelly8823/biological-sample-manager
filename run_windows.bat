@@ -1,6 +1,18 @@
 @echo off
-if not exist .venv py -m venv .venv
-call .venv\Scripts\activate
-py -m pip install -r requirements.txt
-py -m streamlit run app.py
-pause
+setlocal
+cd /d "%~dp0"
+
+where py >nul 2>nul
+if errorlevel 1 (
+    python run.py %*
+) else (
+    py -3 run.py %*
+)
+
+set "exit_code=%errorlevel%"
+if not "%exit_code%"=="0" (
+    echo.
+    echo Biological Sample Manager stopped with exit code %exit_code%.
+    pause
+)
+exit /b %exit_code%

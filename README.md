@@ -10,37 +10,29 @@ Local-first sample tracking application using Python, Streamlit, and SQLite.
 - Audit log records create/update/delete activity.
 
 ## Run on Windows
-1. Extract this folder.
-2. Install Python 3.10+ from https://www.python.org/downloads/.
-3. Open Command Prompt in this folder and run:
-
-```bat
-py -m venv .venv
-.venv\Scripts\activate
-py -m pip install -r requirements.txt
-streamlit run app.py
-```
-
-Or double-click `run_windows.bat`.
+1. Install Python 3.10+ from https://www.python.org/downloads/.
+2. Double-click `run_windows.bat`, or run `py -3 run.py` from this folder.
 
 ## Run on macOS/Linux
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-streamlit run app.py
+./run_unix.sh
 ```
+
+Alternatively, run `python3 run.py`. Both launchers create `.venv` if needed,
+install requirements when the manifest changes or dependencies are missing, and
+start Streamlit from the application folder. Extra Streamlit arguments can be
+passed through, for example `./run_unix.sh --server.port 8502`.
 
 The browser opens at `http://localhost:8501`.
 
 ## First use
-1. Manage categories -> Studies: create a study.
-2. Manage categories -> Mice: create a mouse and assign it to a study.
+1. In Studies, add a study.
+2. In Mice, add a mouse and assign it to a study.
 3. Add at least one organ and fixative.
-4. Add sample: select mouse, date, organ, fixative. Study is displayed automatically.
-5. Search & records: filter, edit, delete, and export results to CSV or Excel.
-6. Audit & backups: inspect recent audit events and create/download a SQLite backup.
+4. In Samples, add a sample by selecting a mouse, date, organ, and fixative.
+5. Use the Search views to filter, edit, and delete records.
+6. In Admin, inspect audit events or create a SQLite backup.
 
 ## Operational notes
 - Intended for a single local user/computer, not simultaneous multi-user use.
