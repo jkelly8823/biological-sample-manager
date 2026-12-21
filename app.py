@@ -257,33 +257,34 @@ def clear_search_filters():
     st.session_state["search_text"] = ""
     st.session_state["search_notes"] = ""
     st.session_state["filters"] = {}
-    key="sample_grid_version"
-    st.session_state[key]=st.session_state.get(key,0)+1
+    clear_table_selection("search_results_table")
+
+def clear_table_selection(key):
+    if key in st.session_state:
+        st.session_state[key]={"selection":{"rows":[]}}
 
 def clear_record_selections():
     st.session_state["active_record_action"]=None
-    key="sample_grid_version"
-    st.session_state[key]=st.session_state.get(key,0)+1
-    for entity in ("studies","mice","organs","fixatives"):
-        key=f"category_grid_version_{entity}"
-        st.session_state[key]=st.session_state.get(key,0)+1
+    for key in (
+        "search_results_table","manage_studies","manage_mice",
+        "manage_organs","manage_fixatives"):
+        clear_table_selection(key)
 
-def clear_category_search(filters_key,widget_defaults,grid_version_key):
+def clear_category_search(filters_key,widget_defaults,table_key):
     for widget_key,default in widget_defaults:
         st.session_state[widget_key]=list(default) if isinstance(default,list) else default
     st.session_state[filters_key]={"selectors":{},"text_fields":{},"text":""}
-    st.session_state[grid_version_key]=st.session_state.get(grid_version_key,0)+1
+    clear_table_selection(table_key)
     st.session_state["active_record_action"]=None
 
 def category_search_controls(frame,entity,selectors,text_columns,show_search=True):
     filters_key=f"category_filters_{entity}"
-    grid_version_key=f"category_grid_version_{entity}"
+    table_key=f"manage_{entity}"
     text_key=f"category_search_text_{entity}"
     st.session_state.setdefault(
         filters_key,{"selectors":{},"text_fields":{},"text":""})
-    st.session_state.setdefault(grid_version_key,0)
     if not show_search:
-        return frame,st.session_state[grid_version_key]
+        return frame
     selector_keys={}
     widget_defaults=[]
     text_filter_columns=[
@@ -320,7 +321,7 @@ def category_search_controls(frame,entity,selectors,text_columns,show_search=Tru
         clear_col.form_submit_button(
             "Clear filters",key=f"category_clear_button_{entity}",
             on_click=clear_category_search,
-            args=(filters_key,widget_defaults,grid_version_key),
+            args=(filters_key,widget_defaults,table_key),
             use_container_width=True)
     if search:
         text_queries=[
@@ -340,7 +341,7 @@ def category_search_controls(frame,entity,selectors,text_columns,show_search=Tru
                     column:st.session_state[widget_key].strip()
                     for column,widget_key in text_filter_keys.items()},
                 "text":st.session_state[text_key].strip()}
-            st.session_state[grid_version_key]+=1
+            clear_table_selection(table_key)
             st.session_state["active_record_action"]=None
     filters=st.session_state[filters_key]
     active_selectors={
@@ -369,9 +370,11 @@ def category_search_controls(frame,entity,selectors,text_columns,show_search=Tru
     except ValueError as error:
         st.error(str(error))
         filtered=filtered.iloc[0:0]
-    return filtered.reset_index(drop=True),st.session_state[grid_version_key]
+    return filtered.reset_index(drop=True)
 
 def native_table(frame,key,selectable=True):
+    if frame.empty:
+        return frame.iloc[0:0].copy()
     styles=[
         {"selector":"th","props":[
             ("background-color","#F4F7FA"),("color","#31333F"),
@@ -393,7 +396,7 @@ def native_table(frame,key,selectable=True):
         styled=styled.set_properties(subset=left_aligned_ids,**{"text-align":"left"})
     table_options={
         "width":"stretch",
-        "height":min(470,150+min(len(frame),8)*40),
+        "height":"auto",
         "hide_index":True,
         "key":key,
     }
@@ -513,13 +516,12 @@ t_samples,t_studies,t_mice,t_organs,t_fixatives,t_admin=st.tabs(
 
 with t_samples:
     sample_mode=st.segmented_control(
-        "View",["Search","Add"],default="Search",key="sample_mode",
+        "View",["Search","Add"],default=None,key="sample_mode",
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
     if "filters" not in st.session_state:
         st.session_state.filters={}
     if sample_mode=="Add":
-        st.subheader("Submit a biological sample")
         mice=mouse_options()
         organs=options("organs","organ_id","organ_name")
         fixes=options("fixatives","fixative_id","fixative_name")
@@ -549,7 +551,6 @@ with t_samples:
                 except Exception as e: st.error(str(e))
 
     if sample_mode=="Search":
-        st.subheader("Search records")
         studies=options("studies","study_id","study_id")
         mice=mouse_options()
         organs=options("organs","organ_id","organ_name")
@@ -570,9 +571,11 @@ with t_samples:
             term=st.text_input(
                 "Free-text search",key="search_text",help=TEXT_SEARCH_HELP)
             search_col,clear_col,_=st.columns([1,1.25,7])
-            run=search_col.form_submit_button("Search",type="primary",use_container_width=True)
-            clear_col.form_submit_button("Clear filters",on_click=clear_search_filters,
-                                         use_container_width=True)
+            run=search_col.form_submit_button(
+                "Search",type="primary",use_container_width=True)
+            clear_col.form_submit_button(
+                "Clear filters",on_click=clear_search_filters,
+                use_container_width=True)
         if "filters" not in st.session_state: st.session_state.filters={}
         if run:
             try:
@@ -588,8 +591,7 @@ with t_samples:
                     "organ":[x[0] for x in organs if x[1] in organ],
                     "fix":[x[0] for x in fixes if x[1] in fix],
                     "notes":notes_term.strip(),"text":term.strip()}
-                st.session_state["sample_grid_version"]=(
-                    st.session_state.get("sample_grid_version",0)+1)
+                clear_table_selection("search_results_table")
     sample_filters=st.session_state.filters if sample_mode=="Search" else {}
     try:
         result=sample_search(sample_filters)
@@ -602,8 +604,7 @@ with t_samples:
     st.caption(f"{len(result)} matching sample(s)")
     result=result.reset_index(drop=True)
     st.caption("Select one sample to edit, or select multiple samples to delete.")
-    selected_rows=native_table(
-        result,f"search_results_table_{st.session_state.get('sample_grid_version',0)}")
+    selected_rows=native_table(result,"search_results_table")
     selected_ids=selected_rows["Sample ID"].tolist()
     sample_action=record_action_buttons("sample",selected_ids)
     if sample_action=="delete":
@@ -671,7 +672,7 @@ with t_samples:
 ts,tm,to,tf=t_studies,t_mice,t_organs,t_fixatives
 with ts:
     mode=st.segmented_control(
-        "View",["Search","Add"],default="Search",key="studies_mode",
+        "View",["Search","Add"],default=None,key="studies_mode",
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
     if mode=="Add":
@@ -692,14 +693,14 @@ with ts:
             except Exception as e: st.error(str(e))
     study_frame=df("""SELECT study_id AS 'Study ID',study_name AS 'Study Name',
                       description AS Description FROM studies ORDER BY study_id ASC""")
-    study_frame,grid_version=category_search_controls(
+    study_frame=category_search_controls(
         study_frame,"studies",[
             ("Study ID","Study ID","study_id"),
             ("Study Name","Study Name","study_name")],
         ["Study ID","Study Name","Description"],show_search=mode=="Search")
     st.caption(
         f"{len(study_frame)} matching studies. Select one row to edit or multiple rows to delete.")
-    selected_rows=native_table(study_frame,f"manage_studies_{grid_version}")
+    selected_rows=native_table(study_frame,"manage_studies")
     selected=selected_rows.iloc[0] if len(selected_rows)==1 else None
     selected_ids=selected_rows["Study ID"].tolist()
     action=record_action_buttons("study",selected_ids)
@@ -743,7 +744,7 @@ with ts:
                     st.error("Study ID already exists.")
 with tm:
     mode=st.segmented_control(
-        "View",["Search","Add"],default="Search",key="mice_mode",
+        "View",["Search","Add"],default=None,key="mice_mode",
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
     studies=options("studies","study_id","study_id")
@@ -772,7 +773,7 @@ with tm:
                       s.study_name AS 'Study Name',m.strain_group AS 'Strain / Group',m.notes AS Notes
                       FROM mice m JOIN studies s ON s.study_id=m.study_id
                       ORDER BY m.mouse_id ASC""")
-    mouse_frame,grid_version=category_search_controls(
+    mouse_frame=category_search_controls(
         mouse_frame,"mice",
         [
             ("Mouse ID","Mouse ID","mouse_id"),
@@ -783,7 +784,7 @@ with tm:
         show_search=mode=="Search")
     st.caption(
         f"{len(mouse_frame)} matching mice. Select one row to edit or multiple rows to delete.")
-    selected_rows=native_table(mouse_frame,f"manage_mice_{grid_version}")
+    selected_rows=native_table(mouse_frame,"manage_mice")
     selected=selected_rows.iloc[0] if len(selected_rows)==1 else None
     selected_ids=selected_rows["Mouse ID"].tolist()
     action=record_action_buttons("mouse",selected_ids)
@@ -834,7 +835,7 @@ with tm:
                     st.error("Mouse ID already exists or the study is invalid.")
 with to:
     mode=st.segmented_control(
-        "View",["Search","Add"],default="Search",key="organs_mode",
+        "View",["Search","Add"],default=None,key="organs_mode",
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
     if mode=="Add":
@@ -853,7 +854,7 @@ with to:
             except Exception as e: st.error(str(e))
     odf=df("""SELECT organ_id AS 'Organ ID',organ_name AS Organ,detail AS Detail,
                notes AS Notes FROM organs ORDER BY organ_id ASC""")
-    odf,grid_version=category_search_controls(
+    odf=category_search_controls(
         odf,"organs",[
             ("Organ ID","Organ ID","organ_id"),
             ("Organ","Organ","organ_name"),
@@ -861,7 +862,7 @@ with to:
         ["Organ ID","Organ","Detail","Notes"],show_search=mode=="Search")
     st.caption(
         f"{len(odf)} matching organs. Select one row to edit or multiple rows to delete.")
-    selected_rows=native_table(odf,f"manage_organs_{grid_version}")
+    selected_rows=native_table(odf,"manage_organs")
     selected=selected_rows.iloc[0] if len(selected_rows)==1 else None
     selected_ids=[int(value) for value in selected_rows["Organ ID"].tolist()]
     action=record_action_buttons("organ",selected_ids)
@@ -905,7 +906,7 @@ with to:
                     st.error("Organ already exists.")
 with tf:
     mode=st.segmented_control(
-        "View",["Search","Add"],default="Search",key="fixatives_mode",
+        "View",["Search","Add"],default=None,key="fixatives_mode",
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
     if mode=="Add":
@@ -925,7 +926,7 @@ with tf:
     fdf=df("""SELECT fixative_id AS 'Fixative ID',fixative_name AS Fixative,
                formulation AS Formulation,notes AS Notes FROM fixatives
                ORDER BY fixative_id ASC""")
-    fdf,grid_version=category_search_controls(
+    fdf=category_search_controls(
         fdf,"fixatives",[
             ("Fixative ID","Fixative ID","fixative_id"),
             ("Fixative","Fixative","fixative_name"),
@@ -933,7 +934,7 @@ with tf:
         ["Fixative ID","Fixative","Formulation","Notes"],show_search=mode=="Search")
     st.caption(
         f"{len(fdf)} matching fixatives. Select one row to edit or multiple rows to delete.")
-    selected_rows=native_table(fdf,f"manage_fixatives_{grid_version}")
+    selected_rows=native_table(fdf,"manage_fixatives")
     selected=selected_rows.iloc[0] if len(selected_rows)==1 else None
     selected_ids=[int(value) for value in selected_rows["Fixative ID"].tolist()]
     action=record_action_buttons("fixative",selected_ids)
