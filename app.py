@@ -1,8 +1,8 @@
 import sqlite3
+import re
 from pathlib import Path
 from datetime import date, datetime
 from contextlib import contextmanager
-from io import BytesIO
 import pandas as pd
 import streamlit as st
 
@@ -165,11 +165,64 @@ def add_sample(dt, mouse_id, organ, fix, notes):
         log(c,"CREATE","sample",sid,f"mouse={m['mouse_id']}; study={m['study_id']}")
         return sid
 
+TEXT_SEARCH_HELP=(
+    "Search is case-insensitive. Use AND/OR between terms; AND is evaluated before OR. "
+    'Use double quotes for a phrase containing AND/OR, e.g. "research and development". '
+    "Parentheses are unsupported; rewrite (A OR B) AND C as A AND C OR B AND C.")
+
+def parse_text_query(query):
+    if not query.strip():
+        return []
+    if query.count('"')%2:
+        raise ValueError("Close the quoted phrase in the text search.")
+    tokens=re.findall(r'"[^"]*"|\S+',query)
+    parts=[]
+    phrase=[]
+    for token in tokens:
+        if token.startswith('"') and token.endswith('"'):
+            value=token[1:-1].strip()
+            if not value:
+                raise ValueError("Quoted search phrases cannot be empty.")
+            phrase.append(value)
+        elif token.upper() in ("AND","OR"):
+            if not phrase:
+                raise ValueError("Place AND/OR between non-empty search terms.")
+            parts.extend((" ".join(phrase),token.upper()))
+            phrase=[]
+        else:
+            phrase.append(token)
+    if not phrase:
+        raise ValueError("Place AND/OR between non-empty search terms.")
+    parts.append(" ".join(phrase))
+    clauses=[[]]
+    for index,part in enumerate(parts):
+        if index%2==0:
+            clauses[-1].append(part)
+        elif part=="OR":
+            clauses.append([])
+    return clauses
+
+def text_query_mask(frame,query,columns):
+    clauses=parse_text_query(query)
+    matches=pd.Series(False,index=frame.index)
+    if not clauses:
+        return ~matches
+    values=frame[columns].fillna("").astype(str)
+    for terms in clauses:
+        clause_matches=pd.Series(True,index=frame.index)
+        for term in terms:
+            term_matches=pd.Series(False,index=frame.index)
+            for column in columns:
+                term_matches|=values[column].str.contains(
+                    term,case=False,regex=False)
+            clause_matches&=term_matches
+        matches|=clause_matches
+    return matches
+
 def sample_search(f):
     q="""SELECT s.sample_id AS 'Sample ID',s.collection_date AS 'Date',
          st.study_id AS 'Study ID',m.mouse_id AS 'Mouse ID',
-         o.organ_name AS 'Organ',fx.fixative_name AS 'Fixative',
-         s.notes AS 'Notes',s.created_at AS 'Created',s.updated_at AS 'Updated'
+         o.organ_name AS 'Organ',fx.fixative_name AS 'Fixative',s.notes AS 'Notes'
          FROM samples s JOIN mice m ON m.mouse_id=s.mouse_id
          JOIN studies st ON st.study_id=m.study_id
          JOIN organs o ON o.organ_id=s.organ_id
@@ -189,10 +242,12 @@ def sample_search(f):
         if values:
             q+=f" AND {col} IN ({','.join('?' for _ in values)})"
             p.extend(values)
+    result=df(q+" ORDER BY s.sample_id ASC",tuple(p))
+    if f.get("notes"):
+        result=result[text_query_mask(result,f["notes"],["Notes"])]
     if f.get("text"):
-        q+=" AND (s.sample_id LIKE ? OR st.study_id LIKE ? OR m.mouse_id LIKE ? OR o.organ_name LIKE ? OR fx.fixative_name LIKE ? OR s.notes LIKE ?)"
-        p += [f"%{f['text']}%"]*6
-    return df(q+" ORDER BY s.sample_id ASC",tuple(p))
+        result=result[text_query_mask(result,f["text"],result.columns.tolist())]
+    return result.reset_index(drop=True)
 
 def clear_search_filters():
     for key in ("search_from","search_to"):
@@ -200,6 +255,7 @@ def clear_search_filters():
     for key in ("search_study","search_mouse","search_organ","search_fix"):
         st.session_state[key] = []
     st.session_state["search_text"] = ""
+    st.session_state["search_notes"] = ""
     st.session_state["filters"] = {}
     key="sample_grid_version"
     st.session_state[key]=st.session_state.get(key,0)+1
@@ -211,13 +267,11 @@ def clear_record_selections():
     for entity in ("studies","mice","organs","fixatives"):
         key=f"category_grid_version_{entity}"
         st.session_state[key]=st.session_state.get(key,0)+1
-    for entity in ("study","mouse","organ","fixative"):
-        st.session_state[f"add_{entity}_form_open"]=False
 
 def clear_category_search(filters_key,widget_defaults,grid_version_key):
     for widget_key,default in widget_defaults:
         st.session_state[widget_key]=list(default) if isinstance(default,list) else default
-    st.session_state[filters_key]={"selectors":{},"text":""}
+    st.session_state[filters_key]={"selectors":{},"text_fields":{},"text":""}
     st.session_state[grid_version_key]=st.session_state.get(grid_version_key,0)+1
     st.session_state["active_record_action"]=None
 
@@ -225,61 +279,97 @@ def category_search_controls(frame,entity,selectors,text_columns,show_search=Tru
     filters_key=f"category_filters_{entity}"
     grid_version_key=f"category_grid_version_{entity}"
     text_key=f"category_search_text_{entity}"
-    st.session_state.setdefault(filters_key,{"selectors":{},"text":""})
+    st.session_state.setdefault(
+        filters_key,{"selectors":{},"text_fields":{},"text":""})
     st.session_state.setdefault(grid_version_key,0)
     if not show_search:
         return frame,st.session_state[grid_version_key]
     selector_keys={}
     widget_defaults=[]
+    text_filter_columns=[
+        column for column in frame.columns
+        if str(column).casefold() in {"description","notes"}]
+    text_filter_keys={}
     for label,column,key_suffix in selectors:
         widget_key=f"category_filter_{entity}_{key_suffix}"
         selector_keys[column]=widget_key
         widget_defaults.append((widget_key,[]))
         st.session_state.setdefault(widget_key,[])
+    for column in text_filter_columns:
+        widget_key=f"category_text_filter_{entity}_{column.casefold()}"
+        text_filter_keys[column]=widget_key
+        widget_defaults.append((widget_key,""))
+        st.session_state.setdefault(widget_key,"")
     widget_defaults.append((text_key,""))
     st.session_state.setdefault(text_key,"")
     with st.form(f"category_search_form_{entity}"):
-        input_columns=st.columns(min(3,len(selectors)+1))
-        for index,(label,column,_) in enumerate(selectors):
-            values=frame[column].dropna().drop_duplicates().tolist()
-            input_columns[index].multiselect(label,values,key=selector_keys[column])
-        input_columns[len(selectors)].text_input("Free-text search",key=text_key)
+        for start in range(0,len(selectors),3):
+            selector_row=selectors[start:start+3]
+            input_columns=st.columns(len(selector_row))
+            for input_column,(label,column,_) in zip(input_columns,selector_row):
+                values=frame[column].dropna().drop_duplicates().tolist()
+                input_column.multiselect(label,values,key=selector_keys[column])
+        for column,widget_key in text_filter_keys.items():
+            st.text_input(
+                f"{column} contains",key=widget_key,help=TEXT_SEARCH_HELP)
+        st.text_input("Free-text search",key=text_key,help=TEXT_SEARCH_HELP)
         search_col,clear_col,_=st.columns([1,1.25,7])
         search=search_col.form_submit_button(
-            "Search",type="primary",key=f"category_search_button_{entity}")
+            "Search",type="primary",key=f"category_search_button_{entity}",
+            use_container_width=True)
         clear_col.form_submit_button(
             "Clear filters",key=f"category_clear_button_{entity}",
             on_click=clear_category_search,
-            args=(filters_key,widget_defaults,grid_version_key))
+            args=(filters_key,widget_defaults,grid_version_key),
+            use_container_width=True)
     if search:
-        st.session_state[filters_key]={
-            "selectors":{
-                column:st.session_state[widget_key]
-                for column,widget_key in selector_keys.items()},
-            "text":st.session_state[text_key].strip()}
-        st.session_state[grid_version_key]+=1
-        st.session_state["active_record_action"]=None
+        text_queries=[
+            st.session_state[widget_key] for widget_key in text_filter_keys.values()]
+        text_queries.append(st.session_state[text_key])
+        try:
+            for query in text_queries:
+                parse_text_query(query)
+        except ValueError as error:
+            st.error(str(error))
+        else:
+            st.session_state[filters_key]={
+                "selectors":{
+                    column:st.session_state[widget_key]
+                    for column,widget_key in selector_keys.items()},
+                "text_fields":{
+                    column:st.session_state[widget_key].strip()
+                    for column,widget_key in text_filter_keys.items()},
+                "text":st.session_state[text_key].strip()}
+            st.session_state[grid_version_key]+=1
+            st.session_state["active_record_action"]=None
     filters=st.session_state[filters_key]
+    active_selectors={
+        column:values for column,values in filters["selectors"].items()
+        if column in selector_keys}
+    if active_selectors!=filters["selectors"]:
+        filters={**filters,"selectors":active_selectors}
+        st.session_state[filters_key]=filters
     filtered=frame
     for column,values in filters["selectors"].items():
         if values:
             filtered=filtered[filtered[column].isin(values)]
-    search_text=filters["text"]
-    if search_text:
-        matching_rows=pd.Series(False,index=filtered.index)
-        for column in text_columns:
-            matching_rows|=filtered[column].fillna("").astype(str).str.contains(
-                search_text,case=False,regex=False)
-        filtered=filtered[matching_rows]
+    active_text_fields={
+        column:term for column,term in filters.get("text_fields",{}).items()
+        if column in text_filter_keys}
+    if active_text_fields!=filters.get("text_fields",{}):
+        filters={**filters,"text_fields":active_text_fields}
+        st.session_state[filters_key]=filters
+    try:
+        for column,term in active_text_fields.items():
+            if term:
+                filtered=filtered[text_query_mask(filtered,term,[column])]
+        search_text=filters["text"]
+        if search_text:
+            filtered=filtered[text_query_mask(filtered,search_text,text_columns)]
+    except ValueError as error:
+        st.error(str(error))
+        filtered=filtered.iloc[0:0]
     return filtered.reset_index(drop=True),st.session_state[grid_version_key]
-
-def add_form_is_open(entity,label):
-    state_key=f"add_{entity}_form_open"
-    if not st.session_state.get(state_key,False):
-        if st.button(f"Add {label}",key=f"open_add_{entity}"):
-            st.session_state[state_key]=True
-            st.rerun()
-    return st.session_state.get(state_key,False)
 
 def native_table(frame,key,selectable=True):
     styles=[
@@ -291,9 +381,15 @@ def native_table(frame,key,selectable=True):
     ]
     styled=frame.style.set_table_styles(styles)
     left_aligned_ids=[
-        column for column in ("Study ID","Mouse ID","Sample ID","Organ ID","Fixative ID")
-        if column in frame.columns]
+        column for column in frame.columns
+        if str(column).casefold()=="id"
+        or str(column).casefold().endswith((" id","_id"))]
     if left_aligned_ids:
+        id_header_styles=[
+            {"selector":f"th.col{index}","props":[("text-align","left")]}
+            for index,column in enumerate(frame.columns)
+            if column in left_aligned_ids]
+        styled=styled.set_table_styles(id_header_styles,overwrite=False)
         styled=styled.set_properties(subset=left_aligned_ids,**{"text-align":"left"})
     table_options={
         "width":"stretch",
@@ -469,36 +565,41 @@ with t_samples:
             with c:
                 organ=st.multiselect("Organ", [x[1] for x in organs],key="search_organ")
                 fix=st.multiselect("Fixative", [x[1] for x in fixes],key="search_fix")
-            term=st.text_input("Free-text search",key="search_text")
+            notes_term=st.text_input(
+                "Notes contains",key="search_notes",help=TEXT_SEARCH_HELP)
+            term=st.text_input(
+                "Free-text search",key="search_text",help=TEXT_SEARCH_HELP)
             search_col,clear_col,_=st.columns([1,1.25,7])
             run=search_col.form_submit_button("Search",type="primary",use_container_width=True)
             clear_col.form_submit_button("Clear filters",on_click=clear_search_filters,
                                          use_container_width=True)
         if "filters" not in st.session_state: st.session_state.filters={}
         if run:
-            st.session_state.filters={
-                "from":dfrom,"to":dto,
-                "study":[x[0] for x in studies if x[1] in study],
-                "mouse":[x[0] for x in mice if x[0] in mouse],
-                "organ":[x[0] for x in organs if x[1] in organ],
-                "fix":[x[0] for x in fixes if x[1] in fix],"text":term.strip()}
-            st.session_state["sample_grid_version"]=(
-                st.session_state.get("sample_grid_version",0)+1)
-    result=sample_search(
-        st.session_state.filters if sample_mode=="Search" else {})
-    count_col,_,csv_col,excel_col=st.columns(
-        [1.5,6,1,1],vertical_alignment="center")
-    with count_col: st.caption(f"{len(result)} matching sample(s)")
-    if not result.empty:
-        with csv_col:
-            st.download_button("Export CSV",result.to_csv(index=False).encode("utf-8-sig"),
-                               "sample_results.csv","text/csv",use_container_width=True)
-        bio=BytesIO()
-        with pd.ExcelWriter(bio,engine="openpyxl") as writer: result.to_excel(writer,index=False)
-        with excel_col:
-            st.download_button("Export Excel",bio.getvalue(),"sample_results.xlsx",
-                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                               use_container_width=True)
+            try:
+                parse_text_query(notes_term)
+                parse_text_query(term)
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                st.session_state.filters={
+                    "from":dfrom,"to":dto,
+                    "study":[x[0] for x in studies if x[1] in study],
+                    "mouse":[x[0] for x in mice if x[0] in mouse],
+                    "organ":[x[0] for x in organs if x[1] in organ],
+                    "fix":[x[0] for x in fixes if x[1] in fix],
+                    "notes":notes_term.strip(),"text":term.strip()}
+                st.session_state["sample_grid_version"]=(
+                    st.session_state.get("sample_grid_version",0)+1)
+    sample_filters=st.session_state.filters if sample_mode=="Search" else {}
+    try:
+        result=sample_search(sample_filters)
+    except ValueError as error:
+        st.error(str(error))
+        sample_filters={
+            key:value for key,value in sample_filters.items()
+            if key not in ("notes","text")}
+        result=sample_search(sample_filters)
+    st.caption(f"{len(result)} matching sample(s)")
     result=result.reset_index(drop=True)
     st.caption("Select one sample to edit, or select multiple samples to delete.")
     selected_rows=native_table(
@@ -573,31 +674,28 @@ with ts:
         "View",["Search","Add"],default="Search",key="studies_mode",
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
-    if mode=="Add" and add_form_is_open("study","study"):
+    if mode=="Add":
         with st.form("new_study",clear_on_submit=True):
             a,b=st.columns(2)
             sid=a.text_input("Study ID *"); sname=b.text_input("Study name *")
             desc=st.text_area("Description / PI")
-            save_col,cancel_col,_=st.columns([1,1,3])
-            save=save_col.form_submit_button("Save study",use_container_width=True)
-            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
-        if cancel:
-            st.session_state["add_study_form_open"]=False
-            st.rerun()
+            save=st.form_submit_button(
+                "Submit study",type="primary",use_container_width=True)
         if save:
             try:
                 if not sid.strip() or not sname.strip(): raise ValueError("Study ID and name are required.")
                 with db() as c:
                     c.execute("INSERT INTO studies(study_id,study_name,description) VALUES(?,?,?)",(sid.strip(),sname.strip(),desc.strip()))
                     log(c,"CREATE","study",sid,sname)
-                st.session_state["add_study_form_open"]=False
                 st.success("Study added."); st.rerun()
             except sqlite3.IntegrityError: st.error("Study ID already exists.")
             except Exception as e: st.error(str(e))
     study_frame=df("""SELECT study_id AS 'Study ID',study_name AS 'Study Name',
                       description AS Description FROM studies ORDER BY study_id ASC""")
     study_frame,grid_version=category_search_controls(
-        study_frame,"studies",[("Study ID","Study ID","study_id")],
+        study_frame,"studies",[
+            ("Study ID","Study ID","study_id"),
+            ("Study Name","Study Name","study_name")],
         ["Study ID","Study Name","Description"],show_search=mode=="Search")
     st.caption(
         f"{len(study_frame)} matching studies. Select one row to edit or multiple rows to delete.")
@@ -651,17 +749,13 @@ with tm:
     studies=options("studies","study_id","study_id")
     if not studies: st.info("Add a study first.")
     else:
-        if mode=="Add" and add_form_is_open("mouse","mouse"):
+        if mode=="Add":
             with st.form("new_mouse",clear_on_submit=True):
                 a,b=st.columns(2)
                 mid=a.text_input("Mouse ID *"); study=b.selectbox("Study *",[x[1] for x in studies])
                 strain=a.text_input("Strain / group"); note=b.text_area("Notes")
-                save_col,cancel_col,_=st.columns([1,1,3])
-                save=save_col.form_submit_button("Save mouse",use_container_width=True)
-                cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
-            if cancel:
-                st.session_state["add_mouse_form_open"]=False
-                st.rerun()
+                save=st.form_submit_button(
+                    "Submit mouse",type="primary",use_container_width=True)
             if save:
                 try:
                     if not mid.strip(): raise ValueError("Mouse ID is required.")
@@ -670,7 +764,6 @@ with tm:
                                   (mid.strip(),study,strain,note))
                         log(c,"CREATE","mouse",f"{study} — {mid.strip()}",
                             f"mouse_id={mid.strip()}; study={study}")
-                    st.session_state["add_mouse_form_open"]=False
                     st.success(f"Mouse linked to {study}."); st.rerun()
                 except sqlite3.IntegrityError:
                     st.error("Mouse ID already exists or the study is invalid.")
@@ -681,7 +774,11 @@ with tm:
                       ORDER BY m.mouse_id ASC""")
     mouse_frame,grid_version=category_search_controls(
         mouse_frame,"mice",
-        [("Study ID","Study ID","study_id"),("Mouse ID","Mouse ID","mouse_id")],
+        [
+            ("Mouse ID","Mouse ID","mouse_id"),
+            ("Study ID","Study ID","study_id"),
+            ("Study Name","Study Name","study_name"),
+            ("Strain / Group","Strain / Group","strain_group")],
         ["Mouse ID","Study ID","Study Name","Strain / Group","Notes"],
         show_search=mode=="Search")
     st.caption(
@@ -740,29 +837,27 @@ with to:
         "View",["Search","Add"],default="Search",key="organs_mode",
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
-    if mode=="Add" and add_form_is_open("organ","organ"):
+    if mode=="Add":
         with st.form("new_organ",clear_on_submit=True):
             name=st.text_input("Organ name *"); detail=st.text_input("Anatomical detail"); note=st.text_area("Notes")
-            save_col,cancel_col,_=st.columns([1,1,3])
-            save=save_col.form_submit_button("Save organ",use_container_width=True)
-            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
-        if cancel:
-            st.session_state["add_organ_form_open"]=False
-            st.rerun()
+            save=st.form_submit_button(
+                "Submit organ",type="primary",use_container_width=True)
         if save:
             try:
                 if not name.strip(): raise ValueError("Organ name is required.")
                 with db() as c:
                     c.execute("INSERT INTO organs(organ_name,detail,notes) VALUES(?,?,?)",(name.strip(),detail,note))
                     log(c,"CREATE","organ",name,detail)
-                st.session_state["add_organ_form_open"]=False
                 st.success("Organ added."); st.rerun()
             except sqlite3.IntegrityError: st.error("Organ already exists.")
             except Exception as e: st.error(str(e))
     odf=df("""SELECT organ_id AS 'Organ ID',organ_name AS Organ,detail AS Detail,
                notes AS Notes FROM organs ORDER BY organ_id ASC""")
     odf,grid_version=category_search_controls(
-        odf,"organs",[("Organ ID","Organ ID","organ_id")],
+        odf,"organs",[
+            ("Organ ID","Organ ID","organ_id"),
+            ("Organ","Organ","organ_name"),
+            ("Detail","Detail","detail")],
         ["Organ ID","Organ","Detail","Notes"],show_search=mode=="Search")
     st.caption(
         f"{len(odf)} matching organs. Select one row to edit or multiple rows to delete.")
@@ -813,22 +908,17 @@ with tf:
         "View",["Search","Add"],default="Search",key="fixatives_mode",
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
-    if mode=="Add" and add_form_is_open("fixative","fixative"):
+    if mode=="Add":
         with st.form("new_fix",clear_on_submit=True):
             name=st.text_input("Fixative name *"); formulation=st.text_input("Concentration / formulation"); note=st.text_area("Notes")
-            save_col,cancel_col,_=st.columns([1,1,3])
-            save=save_col.form_submit_button("Save fixative",use_container_width=True)
-            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
-        if cancel:
-            st.session_state["add_fixative_form_open"]=False
-            st.rerun()
+            save=st.form_submit_button(
+                "Submit fixative",type="primary",use_container_width=True)
         if save:
             try:
                 if not name.strip(): raise ValueError("Fixative name is required.")
                 with db() as c:
                     c.execute("INSERT INTO fixatives(fixative_name,formulation,notes) VALUES(?,?,?)",(name.strip(),formulation,note))
                     log(c,"CREATE","fixative",name,formulation)
-                st.session_state["add_fixative_form_open"]=False
                 st.success("Fixative added."); st.rerun()
             except sqlite3.IntegrityError: st.error("Fixative already exists.")
             except Exception as e: st.error(str(e))
@@ -836,7 +926,10 @@ with tf:
                formulation AS Formulation,notes AS Notes FROM fixatives
                ORDER BY fixative_id ASC""")
     fdf,grid_version=category_search_controls(
-        fdf,"fixatives",[("Fixative ID","Fixative ID","fixative_id")],
+        fdf,"fixatives",[
+            ("Fixative ID","Fixative ID","fixative_id"),
+            ("Fixative","Fixative","fixative_name"),
+            ("Formulation","Formulation","formulation")],
         ["Fixative ID","Fixative","Formulation","Notes"],show_search=mode=="Search")
     st.caption(
         f"{len(fdf)} matching fixatives. Select one row to edit or multiple rows to delete.")
@@ -885,18 +978,54 @@ with tf:
                     st.error("Fixative already exists.")
 
 with t_admin:
-    st.subheader("Audit log")
-    audit_frame=df("""SELECT event_time AS Timestamp,action AS Action,
-                      entity_type AS Type,entity_id AS ID,details AS Details
-                      FROM audit_log ORDER BY event_time DESC,audit_id DESC LIMIT 1000""")
-    native_table(audit_frame,"audit_log",selectable=False)
-    st.divider()
-    if st.button("Create database backup"):
-        BACKUPS.mkdir(exist_ok=True)
-        path=BACKUPS/f"biological_samples_{datetime.now():%Y%m%d_%H%M%S}.db"
-        with sqlite3.connect(DB) as src,sqlite3.connect(path) as dest: src.backup(dest)
-        st.success(f"Backup created: {path.name}")
-        st.download_button("Download backup",path.read_bytes(),path.name,"application/octet-stream")
+    admin_view=st.segmented_control(
+        "Admin",["Audit Log","Backups"],default="Audit Log",key="admin_view",
+        label_visibility="collapsed",width="stretch")
+    if admin_view=="Audit Log":
+        audit_frame=df("""SELECT event_time AS Timestamp,action AS Action,
+                          entity_type AS Type,entity_id AS ID,details AS Details
+                          FROM audit_log ORDER BY event_time DESC,audit_id DESC LIMIT 1000""")
+        native_table(audit_frame,"audit_log",selectable=False)
+    else:
+        st.session_state.setdefault("backup_name_version",0)
+        name_version=st.session_state["backup_name_version"]
+        name_key=f"backup_database_name_{name_version}"
+        with st.form("create_database_backup_form"):
+            backup_directory=st.text_input(
+                "Path",value=str(BACKUPS.resolve()),key="backup_directory")
+            database_name=st.text_input(
+                "Database name",
+                value=f"biological_samples_{datetime.now():%Y%m%d_%H%M%S}.db",
+                key=name_key)
+            create=st.form_submit_button(
+                "Create Backup",type="primary",use_container_width=True)
+        if create:
+            st.session_state.pop("backup_created_name",None)
+            try:
+                if not backup_directory.strip():
+                    raise ValueError("Backup path is required.")
+                if not database_name.strip():
+                    raise ValueError("Database name is required.")
+                if Path(database_name).name!=database_name:
+                    raise ValueError("Database name must be a file name, not a path.")
+                directory=Path(backup_directory).expanduser()
+                if not directory.is_absolute():
+                    directory=BASE/directory
+                directory.mkdir(parents=True,exist_ok=True)
+                backup_path=(directory/database_name).resolve()
+                if backup_path==DB.resolve():
+                    raise ValueError("The backup cannot overwrite the active database.")
+                if backup_path.exists():
+                    raise FileExistsError(f"A file already exists at {backup_path}.")
+                with sqlite3.connect(DB) as source,sqlite3.connect(backup_path) as target:
+                    source.backup(target)
+                st.session_state["backup_created_name"]=backup_path.name
+                st.session_state["backup_name_version"]=name_version+1
+            except (OSError,sqlite3.Error,ValueError) as error:
+                st.error(f"Could not create database backup: {error}")
+        backup_name=st.session_state.get("backup_created_name")
+        if backup_name:
+            st.success(f"Backup created: {backup_name}")
 
 st.divider()
 st.caption("Single-user local starter application. Database: biological_samples.db. Keep backups. Not validated for GLP/GMP/21 CFR Part 11.")
