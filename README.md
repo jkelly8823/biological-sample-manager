@@ -25,6 +25,7 @@ start Streamlit from the application folder. Extra Streamlit arguments can be
 passed through, for example `./run_unix.sh --server.port 8502`.
 
 The browser opens at `http://localhost:8501`.
+Light and dark palettes are configured in `.streamlit/config.toml`; switch the appearance from Streamlit's app menu.
 
 ## First use
 1. In Studies, add a study.

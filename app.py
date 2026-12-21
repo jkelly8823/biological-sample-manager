@@ -14,22 +14,6 @@ st.set_page_config(page_title="Biological Sample Manager", page_icon="🧫", lay
 
 st.markdown("""
 <style>
-:root {
-  --bsm-ink: CanvasText;
-  --bsm-muted: color-mix(in srgb, CanvasText 64%, Canvas);
-  --bsm-line: color-mix(in srgb, CanvasText 17%, Canvas);
-  --bsm-surface: color-mix(in srgb, CanvasText 4%, Canvas);
-  --bsm-subtle: color-mix(in srgb, CanvasText 8%, Canvas);
-  --bsm-accent: color-mix(in srgb, CanvasText 30%, #2f6758);
-  --bsm-accent-soft: color-mix(in srgb, var(--bsm-accent) 14%, Canvas);
-  --bsm-danger: color-mix(in srgb, CanvasText 30%, #a84c42);
-}
-
-.stApp {
-  background: transparent;
-  color: var(--bsm-ink);
-}
-
 header[data-testid="stHeader"] {
   position: relative;
   background: transparent;
@@ -49,25 +33,21 @@ main[data-testid="stMain"] {
 }
 
 .block-container {
-  max-width: 1180px;
-  padding-top: 2.25rem;
+  max-width: 1240px;
+  padding-top: 1.8rem;
   padding-bottom: 3.5rem;
 }
 
 .bsm-header {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 1.5rem;
-  margin-bottom: 1.25rem;
-  padding-bottom: 1.25rem;
-  border-bottom: 1px solid var(--bsm-line);
+  display: block;
+  margin-bottom: 1.35rem;
+  padding: 0.15rem 0 1.35rem;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent);
 }
 
 .bsm-title {
   margin: 0;
-  color: var(--bsm-ink);
-  font-size: 2rem;
+  font-size: clamp(1.8rem, 3vw, 2.35rem);
   line-height: 1.12;
   letter-spacing: -0.035em;
 }
@@ -75,45 +55,31 @@ main[data-testid="stMain"] {
 .bsm-subtitle {
   max-width: 560px;
   margin: 0.55rem 0 0;
-  color: var(--bsm-muted);
+  opacity: 0.76;
   font-size: 0.92rem;
   line-height: 1.55;
 }
 
-.bsm-status {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  margin-bottom: 0.12rem;
-  padding: 0.42rem 0.65rem;
-  border: 1px solid var(--bsm-line);
-  border-radius: 999px;
-  background: var(--bsm-surface);
-  color: var(--bsm-muted);
-  font-size: 0.78rem;
-  font-weight: 650;
-  white-space: nowrap;
-}
-
-.bsm-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #56a084;
-  box-shadow: 0 0 0 3px color-mix(in srgb, #56a084 16%, Canvas);
-}
-
 [data-testid="stMetric"] {
-  padding: 0.9rem 1rem 0.85rem;
-  border: 1px solid var(--bsm-line);
-  border-radius: 12px;
-  background: var(--bsm-surface);
-  box-shadow: 0 1px 2px color-mix(in srgb, CanvasText 4%, transparent);
+  position: relative;
+  overflow: hidden;
+  padding: 1rem 1.05rem 0.95rem;
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, Canvas 97%, CanvasText 3%);
+  box-shadow: 0 3px 12px color-mix(in srgb, CanvasText 5%, transparent);
+}
+
+[data-testid="stMetric"]:after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 1px;
+  background: color-mix(in srgb, currentColor 14%, transparent);
 }
 
 [data-testid="stMetricLabel"] {
-  color: var(--bsm-muted);
+  opacity: 0.76;
   font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.035em;
@@ -121,39 +87,26 @@ main[data-testid="stMain"] {
 }
 
 [data-testid="stMetricValue"] {
-  color: var(--bsm-ink);
-  font-size: 1.65rem;
+  font-size: 1.72rem;
   font-weight: 720;
   letter-spacing: -0.03em;
 }
 
 [role="tablist"] {
-  gap: 0.2rem;
-  border-bottom: 1px solid var(--bsm-line);
+  gap: 0.28rem;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  margin-top: 0.65rem;
 }
 
 [role="tab"] {
   height: 3.15rem;
-  padding: 0 0.85rem;
-  color: var(--bsm-muted);
+  padding: 0 0.9rem;
   font-size: 0.92rem;
   font-weight: 650;
 }
 
 [role="tab"]:hover {
-  color: var(--bsm-accent);
-  background: transparent;
-}
-
-[role="tab"][aria-selected="true"] {
-  color: var(--bsm-accent);
-  border-bottom-color: var(--bsm-accent) !important;
-}
-
-[role="radio"][data-variant="segmented_control"][aria-checked="true"] {
-  border-color: var(--bsm-accent) !important;
-  background: var(--bsm-accent-soft) !important;
-  color: var(--bsm-accent) !important;
+  border-radius: 8px 8px 0 0;
 }
 
 [data-testid="stSegmentedControl"] {
@@ -161,12 +114,12 @@ main[data-testid="stMain"] {
 }
 
 [data-testid="stForm"] {
-  margin: 0.2rem 0 1rem;
-  padding: 1.15rem 1.15rem 1rem;
-  border: 1px solid var(--bsm-line);
-  border-radius: 12px;
-  background: var(--bsm-surface);
-  box-shadow: 0 1px 2px color-mix(in srgb, CanvasText 4%, transparent);
+  margin: 0.35rem 0 1.15rem;
+  padding: 1.25rem 1.25rem 1.05rem;
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, Canvas 97%, CanvasText 3%);
+  box-shadow: 0 3px 14px color-mix(in srgb, CanvasText 5%, transparent);
 }
 
 [data-testid="stForm"] [data-testid="stFormSubmitButton"] {
@@ -179,42 +132,31 @@ div[data-testid="stDateInput"] input,
 div[data-testid="stTextArea"] textarea,
 div[data-testid="stSelectbox"] > div,
 div[data-testid="stMultiSelect"] > div {
-  border-radius: 8px;
+  border-radius: 7px;
 }
 
 .stButton > button,
 .stFormSubmitButton > button {
   min-height: 2.55rem;
-  border-radius: 8px;
-  border: 1px solid var(--bsm-line);
-  color: var(--bsm-ink);
+  border-radius: 7px;
   font-weight: 700;
-  box-shadow: none;
-  transition: border-color 120ms ease, background 120ms ease, transform 120ms ease;
+  transition: transform 120ms ease, box-shadow 120ms ease;
 }
 
 .stButton > button:hover,
 .stFormSubmitButton > button:hover {
-  border-color: var(--bsm-muted);
+  box-shadow: 0 3px 8px color-mix(in srgb, CanvasText 10%, transparent);
   transform: translateY(-1px);
-}
-
-.stButton > button[kind^="primary"],
-.stFormSubmitButton > button[kind^="primary"] {
-  border-color: var(--bsm-accent);
-  background: var(--bsm-accent);
-  color: Canvas;
 }
 
 [data-testid="stDataFrame"] {
   overflow: hidden;
-  border: 1px solid var(--bsm-line);
-  border-radius: 11px;
-  background: var(--bsm-surface);
+  border-radius: 9px;
+  box-shadow: 0 3px 12px color-mix(in srgb, CanvasText 5%, transparent);
 }
 
 [data-testid="stCaptionContainer"] {
-  color: var(--bsm-muted);
+  opacity: 0.78;
   font-size: 0.82rem;
 }
 
@@ -229,19 +171,12 @@ div[data-testid="stAlert"][data-baseweb="notification"] {
 }
 
 hr {
-  border-color: var(--bsm-line);
   margin: 1.25rem 0;
 }
 
 @media (max-width: 640px) {
   .block-container {
     padding: 1.25rem 0.75rem 2.5rem;
-  }
-  .bsm-header {
-    align-items: flex-start;
-  }
-  .bsm-status {
-    display: none;
   }
   .bsm-title {
     font-size: 1.55rem;
@@ -613,14 +548,7 @@ def category_search_controls(frame,entity,selectors,text_columns,show_search=Tru
 def native_table(frame,key,selectable=True):
     if frame.empty:
         return frame.iloc[0:0].copy()
-    styles=[
-        {"selector":"th","props":[
-            ("background-color","var(--bsm-subtle)"),("color","var(--bsm-ink)"),
-            ("font-weight","600"),("border-right","1px solid var(--bsm-line)")]},
-        {"selector":"td","props":[
-            ("color","var(--bsm-ink)"),("border-right","1px solid var(--bsm-line)")]},
-    ]
-    styled=frame.style.set_table_styles(styles)
+    styled=frame.style
     left_aligned_ids=[
         column for column in frame.columns
         if str(column).casefold()=="id"
@@ -743,7 +671,6 @@ st.markdown("""
     <h1 class="bsm-title">Biological Sample Manager</h1>
     <p class="bsm-subtitle">A local record for studies, mice, organs, fixatives, and collected samples.</p>
   </div>
-  <div class="bsm-status"><span class="bsm-status-dot"></span>Local database</div>
 </div>
 """, unsafe_allow_html=True)
 with db() as c:
