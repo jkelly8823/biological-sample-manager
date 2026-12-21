@@ -12,6 +12,238 @@ BACKUPS = BASE / "backups"
 
 st.set_page_config(page_title="Biological Sample Manager", page_icon="🧫", layout="wide")
 
+st.markdown("""
+<style>
+:root {
+  --bsm-ink: #17211f;
+  --bsm-muted: #63706c;
+  --bsm-line: #dfe7e3;
+  --bsm-surface: #ffffff;
+  --bsm-subtle: #f4f7f5;
+  --bsm-accent: #2f6758;
+  --bsm-accent-soft: #eaf2ef;
+  --bsm-danger: #a84c42;
+}
+
+.stApp {
+  background: #f7f9f8;
+  color: var(--bsm-ink);
+}
+
+header[data-testid="stHeader"] {
+  position: relative;
+  background: #f7f9f8;
+  box-shadow: none;
+}
+
+[data-testid="stAppViewContainer"] {
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+main[data-testid="stMain"] {
+  height: auto;
+  max-height: none;
+  overflow: visible;
+  flex: 0 0 auto;
+}
+
+.block-container {
+  max-width: 1180px;
+  padding-top: 2.25rem;
+  padding-bottom: 3.5rem;
+}
+
+.bsm-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1.5rem;
+  margin-bottom: 1.25rem;
+  padding-bottom: 1.25rem;
+  border-bottom: 1px solid var(--bsm-line);
+}
+
+.bsm-title {
+  margin: 0;
+  color: var(--bsm-ink);
+  font-size: 2rem;
+  line-height: 1.12;
+  letter-spacing: -0.035em;
+}
+
+.bsm-subtitle {
+  max-width: 560px;
+  margin: 0.55rem 0 0;
+  color: var(--bsm-muted);
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+
+.bsm-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 0.12rem;
+  padding: 0.42rem 0.65rem;
+  border: 1px solid var(--bsm-line);
+  border-radius: 999px;
+  background: var(--bsm-surface);
+  color: var(--bsm-muted);
+  font-size: 0.78rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.bsm-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #56a084;
+  box-shadow: 0 0 0 3px #edf6f1;
+}
+
+[data-testid="stMetric"] {
+  padding: 0.9rem 1rem 0.85rem;
+  border: 1px solid var(--bsm-line);
+  border-radius: 12px;
+  background: var(--bsm-surface);
+  box-shadow: 0 1px 2px rgba(23, 33, 31, 0.025);
+}
+
+[data-testid="stMetricLabel"] {
+  color: var(--bsm-muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.035em;
+  text-transform: uppercase;
+}
+
+[data-testid="stMetricValue"] {
+  color: var(--bsm-ink);
+  font-size: 1.65rem;
+  font-weight: 720;
+  letter-spacing: -0.03em;
+}
+
+[data-baseweb="tab-list"] {
+  gap: 0.2rem;
+  border-bottom: 1px solid var(--bsm-line);
+}
+
+[data-baseweb="tab"] {
+  height: 3.15rem;
+  padding: 0 0.85rem;
+  color: var(--bsm-muted);
+  font-size: 0.92rem;
+  font-weight: 650;
+}
+
+[data-baseweb="tab"]:hover {
+  color: var(--bsm-accent);
+  background: transparent;
+}
+
+[aria-selected="true"][data-baseweb="tab"] {
+  color: var(--bsm-accent);
+  border-bottom-color: var(--bsm-accent) !important;
+}
+
+[data-testid="stSegmentedControl"] {
+  margin: 0.25rem 0 0.65rem;
+}
+
+[data-testid="stForm"] {
+  margin: 0.2rem 0 1rem;
+  padding: 1.15rem 1.15rem 1rem;
+  border: 1px solid var(--bsm-line);
+  border-radius: 12px;
+  background: var(--bsm-surface);
+  box-shadow: 0 1px 2px rgba(23, 33, 31, 0.025);
+}
+
+[data-testid="stForm"] [data-testid="stFormSubmitButton"] {
+  padding-top: 0.35rem;
+}
+
+div[data-testid="stTextInput"] input,
+div[data-testid="stNumberInput"] input,
+div[data-testid="stDateInput"] input,
+div[data-testid="stTextArea"] textarea,
+div[data-testid="stSelectbox"] > div,
+div[data-testid="stMultiSelect"] > div {
+  border-radius: 8px;
+}
+
+.stButton > button,
+.stFormSubmitButton > button {
+  min-height: 2.55rem;
+  border-radius: 8px;
+  border: 1px solid var(--bsm-line);
+  color: var(--bsm-ink);
+  font-weight: 700;
+  box-shadow: none;
+  transition: border-color 120ms ease, background 120ms ease, transform 120ms ease;
+}
+
+.stButton > button:hover,
+.stFormSubmitButton > button:hover {
+  border-color: #bac9c2;
+  transform: translateY(-1px);
+}
+
+.stButton > button[kind="primary"],
+.stFormSubmitButton > button[kind="primary"] {
+  border-color: var(--bsm-accent);
+  background: var(--bsm-accent);
+  color: #ffffff;
+}
+
+[data-testid="stDataFrame"] {
+  overflow: hidden;
+  border: 1px solid var(--bsm-line);
+  border-radius: 11px;
+  background: var(--bsm-surface);
+}
+
+[data-testid="stCaptionContainer"] {
+  color: var(--bsm-muted);
+  font-size: 0.82rem;
+}
+
+div[data-testid="stAlert"] {
+  border-radius: 10px;
+  border-width: 1px;
+  border-left-width: 3px;
+}
+
+div[data-testid="stAlert"][data-baseweb="notification"] {
+  box-shadow: none;
+}
+
+hr {
+  border-color: var(--bsm-line);
+  margin: 1.25rem 0;
+}
+
+@media (max-width: 640px) {
+  .block-container {
+    padding: 1.25rem 0.75rem 2.5rem;
+  }
+  .bsm-header {
+    align-items: flex-start;
+  }
+  .bsm-status {
+    display: none;
+  }
+  .bsm-title {
+    font-size: 1.55rem;
+  }
+}
+</style>
+""", unsafe_allow_html=True)
+
 @contextmanager
 def db():
     c = sqlite3.connect(DB)
@@ -499,8 +731,15 @@ def delete_confirmation_dialog(entity,record_ids,message,delete_action):
     if confirm:
         delete_action()
 
-st.title("🧫 Biological Sample Manager")
-st.caption("Local relational database • Each mouse belongs to one study; sample study is derived through its mouse.")
+st.markdown("""
+<div class="bsm-header">
+  <div>
+    <h1 class="bsm-title">Biological Sample Manager</h1>
+    <p class="bsm-subtitle">A local record for studies, mice, organs, fixatives, and collected samples.</p>
+  </div>
+  <div class="bsm-status"><span class="bsm-status-dot"></span>Local database</div>
+</div>
+""", unsafe_allow_html=True)
 with db() as c:
     metrics=[("Samples",c.execute("SELECT COUNT(*) FROM samples").fetchone()[0]),
              ("Studies",c.execute("SELECT COUNT(*) FROM studies").fetchone()[0]),
