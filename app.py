@@ -52,6 +52,10 @@ main[data-testid="stMain"] {
   letter-spacing: -0.035em;
 }
 
+.bsm-title a {
+  display: none !important;
+}
+
 .bsm-subtitle {
   max-width: 560px;
   margin: 0.55rem 0 0;
