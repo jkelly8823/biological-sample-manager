@@ -203,70 +203,6 @@ def db():
     finally:
         c.close()
 
-def migrate_mouse_ids(c):
-    mouse_columns=c.execute("PRAGMA table_info(mice)").fetchall()
-    mouse_primary_key=[
-        row["name"] for row in sorted(mouse_columns,key=lambda row:row["pk"])
-        if row["pk"]]
-    sample_columns={row["name"] for row in c.execute("PRAGMA table_info(samples)")}
-    if mouse_primary_key==["mouse_id"] and "mouse_id" in sample_columns and "mouse_key" not in sample_columns:
-        return
-
-    duplicate=c.execute("""SELECT mouse_id FROM mice
-                           GROUP BY mouse_id COLLATE NOCASE HAVING COUNT(*)>1 LIMIT 1""").fetchone()
-    if duplicate:
-        raise sqlite3.IntegrityError(
-            "Cannot restore globally unique mouse IDs while duplicate IDs exist.")
-
-    sample_count=c.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
-    c.execute("BEGIN IMMEDIATE")
-    c.execute("""CREATE TABLE mice_new(
-        mouse_id TEXT PRIMARY KEY COLLATE NOCASE,
-        study_id TEXT NOT NULL COLLATE NOCASE,
-        strain_group TEXT DEFAULT '',
-        notes TEXT DEFAULT '',
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY(study_id) REFERENCES studies(study_id)
-            ON UPDATE CASCADE ON DELETE RESTRICT)""")
-    c.execute("""INSERT INTO mice_new(mouse_id,study_id,strain_group,notes,created_at)
-                 SELECT mouse_id,study_id,strain_group,notes,created_at FROM mice""")
-    c.execute("""CREATE TABLE samples_new(
-        sample_number INTEGER PRIMARY KEY AUTOINCREMENT,
-        sample_id TEXT NOT NULL UNIQUE,
-        collection_date TEXT NOT NULL,
-        mouse_id TEXT NOT NULL,
-        organ_id INTEGER NOT NULL,
-        fixative_id INTEGER NOT NULL,
-        notes TEXT DEFAULT '',
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY(mouse_id) REFERENCES mice_new(mouse_id)
-            ON UPDATE CASCADE ON DELETE RESTRICT,
-        FOREIGN KEY(organ_id) REFERENCES organs(organ_id) ON DELETE RESTRICT,
-        FOREIGN KEY(fixative_id) REFERENCES fixatives(fixative_id) ON DELETE RESTRICT)""")
-    if "mouse_key" in sample_columns:
-        mouse_join="m.mouse_key=s.mouse_key"
-    elif "study_id" in sample_columns:
-        mouse_join="m.study_id=s.study_id AND m.mouse_id=s.mouse_id"
-    else:
-        mouse_join="m.mouse_id=s.mouse_id"
-    c.execute(f"""INSERT INTO samples_new(
-                      sample_number,sample_id,collection_date,mouse_id,organ_id,
-                      fixative_id,notes,created_at,updated_at)
-                  SELECT s.sample_number,s.sample_id,s.collection_date,m.mouse_id,
-                         s.organ_id,s.fixative_id,s.notes,s.created_at,s.updated_at
-                  FROM samples s JOIN mice m ON {mouse_join}""")
-    migrated_sample_count=c.execute("SELECT COUNT(*) FROM samples_new").fetchone()[0]
-    if migrated_sample_count!=sample_count:
-        raise sqlite3.IntegrityError("Could not migrate all samples to globally unique mouse IDs.")
-    c.execute("DROP TABLE samples")
-    c.execute("DROP TABLE mice")
-    c.execute("ALTER TABLE mice_new RENAME TO mice")
-    c.execute("ALTER TABLE samples_new RENAME TO samples")
-    violations=c.execute("PRAGMA foreign_key_check").fetchall()
-    if violations:
-        raise sqlite3.IntegrityError("Mouse relationship migration failed foreign-key validation.")
-
 def init():
     with db() as c:
         c.executescript("""
@@ -274,6 +210,15 @@ def init():
           study_id TEXT PRIMARY KEY COLLATE NOCASE,
           study_name TEXT NOT NULL, description TEXT DEFAULT '',
           created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS study_sample_defaults(
+          study_id TEXT NOT NULL COLLATE NOCASE,
+          organ_id INTEGER NOT NULL,
+          fixative_id INTEGER NOT NULL,
+          PRIMARY KEY(study_id,organ_id,fixative_id),
+          FOREIGN KEY(study_id) REFERENCES studies(study_id)
+            ON UPDATE CASCADE ON DELETE RESTRICT,
+          FOREIGN KEY(organ_id) REFERENCES organs(organ_id) ON DELETE RESTRICT,
+          FOREIGN KEY(fixative_id) REFERENCES fixatives(fixative_id) ON DELETE RESTRICT);
         CREATE TABLE IF NOT EXISTS mice(
           mouse_id TEXT PRIMARY KEY COLLATE NOCASE,
           study_id TEXT NOT NULL COLLATE NOCASE,
@@ -306,7 +251,6 @@ def init():
           event_time TEXT DEFAULT CURRENT_TIMESTAMP, action TEXT NOT NULL,
           entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, details TEXT DEFAULT '');
         """)
-        migrate_mouse_ids(c)
         c.execute("CREATE INDEX IF NOT EXISTS ix_sample_date ON samples(collection_date)")
         c.execute("CREATE INDEX IF NOT EXISTS ix_sample_mouse ON samples(mouse_id)")
 init()
@@ -332,15 +276,72 @@ def sample_id(c):
     r=c.execute("SELECT seq FROM sqlite_sequence WHERE name='samples'").fetchone()
     return f"SMP-{((r[0] if r else 0)+1):06d}"
 
-def add_sample(dt, mouse_id, organ, fix, notes):
+def study_combinations(study_id):
     with db() as c:
-        m=c.execute("SELECT study_id,mouse_id FROM mice WHERE mouse_id=?",(mouse_id,)).fetchone()
-        if not m: raise ValueError("Mouse does not exist.")
-        sid=sample_id(c)
-        c.execute("""INSERT INTO samples(sample_id,collection_date,mouse_id,organ_id,fixative_id,notes)
-                     VALUES(?,?,?,?,?,?)""",(sid,dt.isoformat(),mouse_id,organ,fix,notes.strip()))
-        log(c,"CREATE","sample",sid,f"mouse={m['mouse_id']}; study={m['study_id']}")
-        return sid
+        rows=c.execute("""SELECT o.organ_name,fx.fixative_name
+                          FROM study_sample_defaults d
+                          JOIN organs o ON o.organ_id=d.organ_id
+                          JOIN fixatives fx ON fx.fixative_id=d.fixative_id
+                          WHERE d.study_id=?
+                          ORDER BY o.organ_name,fx.fixative_name""",(study_id,)).fetchall()
+    return [(row["organ_name"],row["fixative_name"]) for row in rows]
+
+def replace_study_combinations(c, study_id, combinations):
+    if len(set(combinations))!=len(combinations):
+        raise ValueError("A study cannot contain duplicate standard combinations.")
+    c.execute("DELETE FROM study_sample_defaults WHERE study_id=?",(study_id,))
+    c.executemany("""INSERT INTO study_sample_defaults(study_id,organ_id,fixative_id)
+                     VALUES(?,?,?)""",
+                  [(study_id,organ_id,fixative_id)
+                   for organ_id,fixative_id in combinations])
+
+def combination_ids(frame, organ_ids, fixative_ids):
+    combinations=[]
+    for _,row in frame.iterrows():
+        organ=row["Organ"]
+        fixative=row["Fixative"]
+        organ_empty=pd.isna(organ) or not str(organ).strip()
+        fixative_empty=pd.isna(fixative) or not str(fixative).strip()
+        if organ_empty and fixative_empty:
+            continue
+        if organ_empty or fixative_empty:
+            raise ValueError("Each combination needs both an organ and a fixative.")
+        if organ not in organ_ids or fixative not in fixative_ids:
+            raise ValueError("Choose an available organ and fixative for each combination.")
+        combinations.append((organ_ids[organ],fixative_ids[fixative]))
+    return combinations
+
+def combination_editor(label, initial, organs, fixatives, key):
+    st.caption(label)
+    return st.data_editor(
+        pd.DataFrame(initial,columns=["Organ","Fixative"]),
+        column_config={
+            "Organ":st.column_config.SelectboxColumn(
+                "Organ",options=organs,required=True),
+            "Fixative":st.column_config.SelectboxColumn(
+                "Fixative",options=fixatives,required=True)},
+        num_rows="dynamic",hide_index=True,key=key,width="stretch")
+
+def add_collection(dt, mouse_id, combinations, notes):
+    if not combinations:
+        raise ValueError("Add at least one sample combination to the collection.")
+    with db() as c:
+        mouse=c.execute(
+            "SELECT study_id,mouse_id FROM mice WHERE mouse_id=?",(mouse_id,)).fetchone()
+        if not mouse:
+            raise ValueError("Mouse does not exist.")
+        sample_ids=[]
+        for organ,fixative in combinations:
+            sid=sample_id(c)
+            c.execute("""INSERT INTO samples(
+                          sample_id,collection_date,mouse_id,organ_id,fixative_id,notes)
+                          VALUES(?,?,?,?,?,?)""",
+                      (sid,dt.isoformat(),mouse_id,organ,fixative,notes.strip()))
+            log(c,"CREATE","sample",sid,
+                f"mouse={mouse['mouse_id']}; study={mouse['study_id']}; "
+                f"organ={organ}; fixative={fixative}")
+            sample_ids.append(sid)
+        return sample_ids
 
 TEXT_SEARCH_HELP=(
     "Search is case-insensitive. Use AND/OR between terms; AND is evaluated before OR. "
@@ -692,12 +693,12 @@ t_samples,t_studies,t_mice,t_organs,t_fixatives,t_admin=st.tabs(
 
 with t_samples:
     sample_mode=st.segmented_control(
-        "View",["Search","Add"],default=None,key="sample_mode",
+        "View",["Search","Add collection"],default=None,key="sample_mode",
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
     if "filters" not in st.session_state:
         st.session_state.filters={}
-    if sample_mode=="Add":
+    if sample_mode=="Add collection":
         mice=mouse_options()
         organs=options("organs","organ_id","organ_name")
         fixes=options("fixatives","fixative_id","fixative_name")
@@ -707,22 +708,27 @@ with t_samples:
             mm={mouse_id:study_id for mouse_id,study_id in mice}
             om={label:ident for ident,label in organs}
             fm={label:ident for ident,label in fixes}
-            with st.form("sample_form",clear_on_submit=True):
-                a,b=st.columns(2)
-                with a:
-                    mouse=st.selectbox("Mouse ID",list(mm))
-                    st.text_input("Associated study (automatic)",mm[mouse],disabled=True)
-                    dt=st.date_input("Collection date",date.today())
-                with b:
-                    organ=st.selectbox("Organ",list(om))
-                    fix=st.selectbox("Fixative",list(fm))
-                    notes=st.text_area("Notes (optional)")
+            mouse=st.selectbox("Mouse ID",list(mm),key="collection_mouse")
+            st.caption(f"Associated study: {mm[mouse]}")
+            default_combinations=study_combinations(mm[mouse])
+            with st.form("collection_form",clear_on_submit=True):
+                dt=st.date_input("Collection date",date.today())
+                st.caption(
+                    "Standard combinations for this mouse's study are prefilled. "
+                    "Edit, add, or remove rows for this collection.")
+                entries=combination_editor(
+                    "Samples to collect",default_combinations,list(om),list(fm),
+                    f"collection_entries_{mouse}")
+                notes=st.text_area("Notes for these samples (optional)")
                 go=st.form_submit_button(
-                    "Submit sample",type="primary",use_container_width=True)
+                    "Submit collection",type="primary",use_container_width=True)
             if go:
                 try:
-                    new=add_sample(dt,mouse,om[organ],fm[fix],notes)
-                    st.success(f"Sample {new} created.")
+                    combinations=combination_ids(entries,om,fm)
+                    created=add_collection(dt,mouse,combinations,notes)
+                    st.success(
+                        f"Collection saved with {len(created)} sample(s): "
+                        f"{', '.join(created)}.")
                     st.rerun()
                 except Exception as e: st.error(str(e))
 
@@ -852,17 +858,27 @@ with ts:
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
     if mode=="Add":
+        study_organs=options("organs","organ_id","organ_name")
+        study_fixatives=options("fixatives","fixative_id","fixative_name")
+        organ_ids={label:ident for ident,label in study_organs}
+        fixative_ids={label:ident for ident,label in study_fixatives}
         with st.form("new_study",clear_on_submit=True):
             a,b=st.columns(2)
             sid=a.text_input("Study ID *"); sname=b.text_input("Study name *")
             desc=st.text_area("Description / PI")
+            st.caption("Optional standard organ/fixative combinations for this study.")
+            defaults=combination_editor(
+                "Standard collection combinations",[],
+                list(organ_ids),list(fixative_ids),"new_study_combinations")
             save=st.form_submit_button(
                 "Submit study",type="primary",use_container_width=True)
         if save:
             try:
                 if not sid.strip() or not sname.strip(): raise ValueError("Study ID and name are required.")
+                combinations=combination_ids(defaults,organ_ids,fixative_ids)
                 with db() as c:
                     c.execute("INSERT INTO studies(study_id,study_name,description) VALUES(?,?,?)",(sid.strip(),sname.strip(),desc.strip()))
+                    replace_study_combinations(c,sid.strip(),combinations)
                     log(c,"CREATE","study",sid,sname)
                 st.success("Study added."); st.rerun()
             except sqlite3.IntegrityError: st.error("Study ID already exists.")
@@ -890,12 +906,22 @@ with ts:
                 "Cannot delete: some selected studies are referenced by mice."))
     if selected is not None and action=="edit":
         study_id=selected["Study ID"]
+        study_organs=options("organs","organ_id","organ_name")
+        study_fixatives=options("fixatives","fixative_id","fixative_name")
+        organ_ids={label:ident for ident,label in study_organs}
+        fixative_ids={label:ident for ident,label in study_fixatives}
+        existing_combinations=study_combinations(study_id)
         with st.form(f"edit_study_{study_id}"):
             new_study_id=st.text_input("Study ID *",study_id,key=f"edit_study_id_{study_id}")
             new_study_name=st.text_input("Study name *",selected["Study Name"],
                                          key=f"edit_study_name_{study_id}")
             new_description=st.text_area("Description / PI",selected["Description"] or "",
                                          key=f"edit_study_description_{study_id}")
+            st.caption("Edit the standard organ/fixative combinations for this study.")
+            defaults=combination_editor(
+                "Standard collection combinations",existing_combinations,
+                list(organ_ids),list(fixative_ids),
+                f"edit_study_combinations_{study_id}")
             save_col,cancel_col,_=st.columns([1,1,3])
             save=save_col.form_submit_button("Save study",use_container_width=True)
             cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
@@ -907,10 +933,13 @@ with ts:
                 st.error("Study ID and name are required.")
             else:
                 try:
+                    combinations=combination_ids(defaults,organ_ids,fixative_ids)
                     with db() as c:
                         c.execute("UPDATE studies SET study_id=?,study_name=?,description=? WHERE study_id=?",
                                   (new_study_id.strip(),new_study_name.strip(),
                                    new_description.strip(),study_id))
+                        replace_study_combinations(
+                            c,new_study_id.strip(),combinations)
                         log(c,"UPDATE","study",study_id,
                             f"study_id={new_study_id.strip()}; study_name={new_study_name.strip()}")
                     st.session_state["active_record_action"]=None
