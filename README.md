@@ -4,10 +4,10 @@ Local-first sample tracking application using Python, Streamlit, and SQLite.
 
 ## Data relationships
 - Studies: primary key `study_id`.
-- Study standard collection combinations map studies to default organ/fixative pairs.
+- Study standard sample combinations map studies to default organ/fixative pairs.
 - Mice: each mouse has exactly one `study_id` foreign key.
 - Samples: each sample references a mouse, organ, and fixative.
-- A collection can create multiple samples for one mouse and date; its entries can differ from the study defaults.
+- Multiple samples can be added for one mouse and date; their organ/fixative pairs can differ from the study defaults.
 - The study for each sample is derived through `Sample -> Mouse -> Study`; it is not duplicated in Samples.
 - Audit log records create/update/delete activity.
 
@@ -33,7 +33,7 @@ Light and dark palettes are configured in `.streamlit/config.toml`; switch the a
 1. Add the organs and fixatives you use.
 2. In Studies, add a study and optionally define its standard organ/fixative combinations.
 3. In Mice, add a mouse and assign it to a study.
-4. In Samples, add a collection; the study's standard combinations are prefilled and can be changed, added, or removed for that collection.
+4. In Samples, add samples; the study's standard combinations are prefilled and can be changed, added, or removed for each sample.
 5. Use the Search views to filter, edit, and delete records.
 6. In Admin, inspect audit events or create a SQLite backup.
 

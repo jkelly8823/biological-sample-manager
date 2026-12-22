@@ -311,20 +311,53 @@ def combination_ids(frame, organ_ids, fixative_ids):
         combinations.append((organ_ids[organ],fixative_ids[fixative]))
     return combinations
 
+def clear_combination_editor(key):
+    st.session_state.pop(f"{key}_rows",None)
+    version_key=f"{key}_version"
+    st.session_state[version_key]=st.session_state.get(version_key,0)+1
+
 def combination_editor(label, initial, organs, fixatives, key):
     st.caption(label)
-    return st.data_editor(
-        pd.DataFrame(initial,columns=["Organ","Fixative"]),
+    rows_key=f"{key}_rows"
+    version_key=f"{key}_version"
+    version=st.session_state.get(version_key,0)
+    initial_frame=st.session_state.get(
+        rows_key,pd.DataFrame(initial,columns=["Organ","Fixative"]))
+    editor_frame=initial_frame.copy()
+    editor_frame["Remove"]=":material/close:"
+    remove_key=f"{key}_remove_{version}"
+    edited=st.data_editor(
+        editor_frame,
         column_config={
             "Organ":st.column_config.SelectboxColumn(
                 "Organ",options=organs,required=True),
             "Fixative":st.column_config.SelectboxColumn(
-                "Fixative",options=fixatives,required=True)},
-        num_rows="dynamic",hide_index=True,key=key,width="stretch")
+                "Fixative",options=fixatives,required=True),
+            "Remove":st.column_config.ButtonColumn(
+                "",type="tertiary",width=40,
+                help="Remove this sample combination",key=remove_key)},
+        num_rows="dynamic",hide_index=True,key=f"{key}_editor_{version}",
+        width="content")
+    clicked=st.session_state.get(remove_key)
+    if clicked is not None:
+        edited_rows=edited[["Organ","Fixative"]]
+        row_index=clicked["row"]
+        if row_index < 0 or row_index >= len(edited_rows):
+            raise ValueError("The selected sample combination no longer exists.")
+        st.session_state[rows_key]=(
+            edited_rows.drop(index=row_index).reset_index(drop=True))
+        st.session_state[version_key]=version+1
+        st.rerun()
+    edited_rows=edited[["Organ","Fixative"]]
+    if len(edited_rows)!=len(initial_frame):
+        st.session_state[rows_key]=edited_rows.reset_index(drop=True)
+        st.session_state[version_key]=version+1
+        st.rerun()
+    return edited_rows
 
-def add_collection(dt, mouse_id, combinations, notes):
+def add_samples(dt, mouse_id, combinations, notes):
     if not combinations:
-        raise ValueError("Add at least one sample combination to the collection.")
+        raise ValueError("Add at least one sample.")
     with db() as c:
         mouse=c.execute(
             "SELECT study_id,mouse_id FROM mice WHERE mouse_id=?",(mouse_id,)).fetchone()
@@ -693,12 +726,18 @@ t_samples,t_studies,t_mice,t_organs,t_fixatives,t_admin=st.tabs(
 
 with t_samples:
     sample_mode=st.segmented_control(
-        "View",["Search","Add collection"],default=None,key="sample_mode",
+        "View",["Search","Add samples"],default=None,key="sample_mode",
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
     if "filters" not in st.session_state:
         st.session_state.filters={}
-    if sample_mode=="Add collection":
+    if sample_mode=="Add samples":
+        if st.session_state.pop("reset_sample_form",False):
+            previous_mouse=st.session_state.get("sample_mouse")
+            if previous_mouse:
+                clear_combination_editor(f"sample_entries_{previous_mouse}")
+            for key in ("sample_date","sample_notes"):
+                st.session_state.pop(key,None)
         mice=mouse_options()
         organs=options("organs","organ_id","organ_name")
         fixes=options("fixatives","fixative_id","fixative_name")
@@ -708,27 +747,30 @@ with t_samples:
             mm={mouse_id:study_id for mouse_id,study_id in mice}
             om={label:ident for ident,label in organs}
             fm={label:ident for ident,label in fixes}
-            mouse=st.selectbox("Mouse ID",list(mm),key="collection_mouse")
+            mouse=st.selectbox("Mouse ID",list(mm),key="sample_mouse")
             st.caption(f"Associated study: {mm[mouse]}")
             default_combinations=study_combinations(mm[mouse])
-            with st.form("collection_form",clear_on_submit=True):
-                dt=st.date_input("Collection date",date.today())
+            with st.container(border=True):
+                dt=st.date_input("Sample date",date.today(),key="sample_date")
                 st.caption(
                     "Standard combinations for this mouse's study are prefilled. "
-                    "Edit, add, or remove rows for this collection.")
+                    "Edit, add, or remove rows for these samples.")
                 entries=combination_editor(
-                    "Samples to collect",default_combinations,list(om),list(fm),
-                    f"collection_entries_{mouse}")
-                notes=st.text_area("Notes for these samples (optional)")
-                go=st.form_submit_button(
-                    "Submit collection",type="primary",use_container_width=True)
+                    "Samples to add",default_combinations,list(om),list(fm),
+                    f"sample_entries_{mouse}")
+                notes=st.text_area(
+                    "Notes for these samples (optional)",key="sample_notes")
+                go=st.button(
+                    "Add samples",type="primary",use_container_width=True,
+                    key="submit_samples")
             if go:
                 try:
                     combinations=combination_ids(entries,om,fm)
-                    created=add_collection(dt,mouse,combinations,notes)
+                    created=add_samples(dt,mouse,combinations,notes)
                     st.success(
-                        f"Collection saved with {len(created)} sample(s): "
+                        f"Added {len(created)} sample(s): "
                         f"{', '.join(created)}.")
+                    st.session_state["reset_sample_form"]=True
                     st.rerun()
                 except Exception as e: st.error(str(e))
 
@@ -858,20 +900,26 @@ with ts:
         on_change=clear_record_selections,label_visibility="collapsed",
         width="stretch")
     if mode=="Add":
+        if st.session_state.pop("reset_new_study_form",False):
+            clear_combination_editor("new_study_combinations")
+            for key in ("new_study_id","new_study_name","new_study_description"):
+                st.session_state.pop(key,None)
         study_organs=options("organs","organ_id","organ_name")
         study_fixatives=options("fixatives","fixative_id","fixative_name")
         organ_ids={label:ident for ident,label in study_organs}
         fixative_ids={label:ident for ident,label in study_fixatives}
-        with st.form("new_study",clear_on_submit=True):
+        with st.container(border=True):
             a,b=st.columns(2)
-            sid=a.text_input("Study ID *"); sname=b.text_input("Study name *")
-            desc=st.text_area("Description / PI")
+            sid=a.text_input("Study ID *",key="new_study_id")
+            sname=b.text_input("Study name *",key="new_study_name")
+            desc=st.text_area("Description",key="new_study_description")
             st.caption("Optional standard organ/fixative combinations for this study.")
             defaults=combination_editor(
-                "Standard collection combinations",[],
+                "Standard organ/fixative combinations",[],
                 list(organ_ids),list(fixative_ids),"new_study_combinations")
-            save=st.form_submit_button(
-                "Submit study",type="primary",use_container_width=True)
+            save=st.button(
+                "Submit study",type="primary",use_container_width=True,
+                key="submit_new_study")
         if save:
             try:
                 if not sid.strip() or not sname.strip(): raise ValueError("Study ID and name are required.")
@@ -880,16 +928,30 @@ with ts:
                     c.execute("INSERT INTO studies(study_id,study_name,description) VALUES(?,?,?)",(sid.strip(),sname.strip(),desc.strip()))
                     replace_study_combinations(c,sid.strip(),combinations)
                     log(c,"CREATE","study",sid,sname)
-                st.success("Study added."); st.rerun()
+                st.success("Study added.")
+                st.session_state["reset_new_study_form"]=True
+                st.rerun()
             except sqlite3.IntegrityError: st.error("Study ID already exists.")
             except Exception as e: st.error(str(e))
-    study_frame=df("""SELECT study_id AS 'Study ID',study_name AS 'Study Name',
-                      description AS Description FROM studies ORDER BY study_id ASC""")
+    study_frame=df("""SELECT s.study_id AS 'Study ID',s.study_name AS 'Study Name',
+                      s.description AS Description,
+                      COALESCE((
+                        SELECT group_concat(combination,'; ')
+                        FROM (
+                          SELECT o.organ_name || ' / ' || fx.fixative_name AS combination
+                          FROM study_sample_defaults d
+                          JOIN organs o ON o.organ_id=d.organ_id
+                          JOIN fixatives fx ON fx.fixative_id=d.fixative_id
+                          WHERE d.study_id=s.study_id
+                          ORDER BY o.organ_name,fx.fixative_name)
+                      ),'') AS 'Standard organ / fixative'
+                      FROM studies s ORDER BY s.study_id ASC""")
     study_frame=category_search_controls(
         study_frame,"studies",[
             ("Study ID","Study ID","study_id"),
             ("Study Name","Study Name","study_name")],
-        ["Study ID","Study Name","Description"],show_search=mode=="Search")
+        ["Study ID","Study Name","Description","Standard organ / fixative"],
+        show_search=mode=="Search")
     st.caption(
         f"{len(study_frame)} matching studies. Select one row to edit or multiple rows to delete.")
     selected_rows=native_table(study_frame,"manage_studies")
@@ -911,21 +973,26 @@ with ts:
         organ_ids={label:ident for ident,label in study_organs}
         fixative_ids={label:ident for ident,label in study_fixatives}
         existing_combinations=study_combinations(study_id)
-        with st.form(f"edit_study_{study_id}"):
+        combination_key=f"edit_study_combinations_{study_id}"
+        with st.container(border=True):
             new_study_id=st.text_input("Study ID *",study_id,key=f"edit_study_id_{study_id}")
             new_study_name=st.text_input("Study name *",selected["Study Name"],
                                          key=f"edit_study_name_{study_id}")
-            new_description=st.text_area("Description / PI",selected["Description"] or "",
+            new_description=st.text_area("Description",selected["Description"] or "",
                                          key=f"edit_study_description_{study_id}")
             st.caption("Edit the standard organ/fixative combinations for this study.")
             defaults=combination_editor(
-                "Standard collection combinations",existing_combinations,
-                list(organ_ids),list(fixative_ids),
-                f"edit_study_combinations_{study_id}")
+                "Standard organ/fixative combinations",existing_combinations,
+                list(organ_ids),list(fixative_ids),combination_key)
             save_col,cancel_col,_=st.columns([1,1,3])
-            save=save_col.form_submit_button("Save study",use_container_width=True)
-            cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+            save=save_col.button(
+                "Save study",use_container_width=True,
+                key=f"save_study_{study_id}")
+            cancel=cancel_col.button(
+                "Cancel",use_container_width=True,
+                key=f"cancel_study_{study_id}")
         if cancel:
+            clear_combination_editor(combination_key)
             st.session_state["active_record_action"]=None
             st.rerun()
         if save:
@@ -942,6 +1009,7 @@ with ts:
                             c,new_study_id.strip(),combinations)
                         log(c,"UPDATE","study",study_id,
                             f"study_id={new_study_id.strip()}; study_name={new_study_name.strip()}")
+                    clear_combination_editor(combination_key)
                     st.session_state["active_record_action"]=None
                     st.success("Study updated.")
                     st.rerun()
