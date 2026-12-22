@@ -330,9 +330,9 @@ def combination_editor(label, initial, organs, fixatives, key):
         editor_frame,
         column_config={
             "Organ":st.column_config.SelectboxColumn(
-                "Organ",options=organs,required=True),
+            "Organ",options=organs,required=True,width=200),
             "Fixative":st.column_config.SelectboxColumn(
-                "Fixative",options=fixatives,required=True),
+            "Fixative",options=fixatives,required=True,width=200),
             "Remove":st.column_config.ButtonColumn(
                 "",type="tertiary",width=40,
                 help="Remove this sample combination",key=remove_key)},
@@ -747,10 +747,14 @@ with t_samples:
             mm={mouse_id:study_id for mouse_id,study_id in mice}
             om={label:ident for ident,label in organs}
             fm={label:ident for ident,label in fixes}
-            mouse=st.selectbox("Mouse ID",list(mm),key="sample_mouse")
-            st.caption(f"Associated study: {mm[mouse]}")
-            default_combinations=study_combinations(mm[mouse])
             with st.container(border=True):
+                mouse_col,study_col=st.columns(2)
+                mouse=mouse_col.selectbox(
+                    "Mouse ID",list(mm),key="sample_mouse")
+                study_col.text_input(
+                    "Study ID",mm[mouse],disabled=True,
+                    key=f"sample_study_id_{mouse}")
+                default_combinations=study_combinations(mm[mouse])
                 dt=st.date_input("Sample date",date.today(),key="sample_date")
                 st.caption(
                     "Standard combinations for this mouse's study are prefilled. "
@@ -852,30 +856,37 @@ with t_samples:
             mouse_ids=[mouse_id for mouse_id,_ in mice]
             organ_by_id={ident:label for label,ident in organ_labels.items()}
             fixative_by_id={ident:label for label,ident in fixative_labels.items()}
-            with st.form(f"edit_sample_{chosen}"):
-                a,b=st.columns(2)
-                with a:
-                    edited_date=st.date_input(
-                        "Date",date.fromisoformat(current["collection_date"]),
-                        key=f"sample_date_{chosen}")
-                    edited_mouse=st.selectbox(
-                        "Mouse",mouse_ids,
-                        index=mouse_ids.index(current["mouse_id"]),
-                        key=f"sample_mouse_{chosen}")
-                with b:
-                    edited_organ=st.selectbox(
-                        "Organ",list(organ_labels),
-                        index=list(organ_labels).index(organ_by_id[current["organ_id"]]),
-                        key=f"sample_organ_{chosen}")
-                    edited_fixative=st.selectbox(
-                        "Fixative",list(fixative_labels),
-                        index=list(fixative_labels).index(fixative_by_id[current["fixative_id"]]),
-                        key=f"sample_fixative_{chosen}")
+            study_by_mouse=dict(mice)
+            with st.container(border=True):
+                mouse_col,study_col=st.columns(2)
+                edited_mouse=mouse_col.selectbox(
+                    "Mouse",mouse_ids,
+                    index=mouse_ids.index(current["mouse_id"]),
+                    key=f"sample_mouse_{chosen}")
+                study_col.text_input(
+                    "Study ID",study_by_mouse[edited_mouse],disabled=True,
+                    key=f"sample_study_id_{chosen}_{edited_mouse}")
+                organ_col,fixative_col=st.columns(2)
+                edited_organ=organ_col.selectbox(
+                    "Organ",list(organ_labels),
+                    index=list(organ_labels).index(organ_by_id[current["organ_id"]]),
+                    key=f"sample_organ_{chosen}")
+                edited_fixative=fixative_col.selectbox(
+                    "Fixative",list(fixative_labels),
+                    index=list(fixative_labels).index(fixative_by_id[current["fixative_id"]]),
+                    key=f"sample_fixative_{chosen}")
+                edited_date=st.date_input(
+                    "Date",date.fromisoformat(current["collection_date"]),
+                    key=f"sample_date_{chosen}")
                 edited_notes=st.text_area("Notes",current["notes"] or "",
                                           key=f"sample_notes_{chosen}")
                 save_col,cancel_col,_=st.columns([1,1,3])
-                save=save_col.form_submit_button("Save changes",use_container_width=True)
-                cancel=cancel_col.form_submit_button("Cancel",use_container_width=True)
+                save=save_col.button(
+                    "Save changes",use_container_width=True,
+                    key=f"save_sample_{chosen}")
+                cancel=cancel_col.button(
+                    "Cancel",use_container_width=True,
+                    key=f"cancel_sample_{chosen}")
             if cancel:
                 st.session_state["active_record_action"]=None
                 st.rerun()
@@ -975,7 +986,9 @@ with ts:
         existing_combinations=study_combinations(study_id)
         combination_key=f"edit_study_combinations_{study_id}"
         with st.container(border=True):
-            new_study_id=st.text_input("Study ID *",study_id,key=f"edit_study_id_{study_id}")
+            new_study_id=st.text_input(
+                "Study ID *",study_id,disabled=True,
+                key=f"edit_study_id_{study_id}")
             new_study_name=st.text_input("Study name *",selected["Study Name"],
                                          key=f"edit_study_name_{study_id}")
             new_description=st.text_area("Description",selected["Description"] or "",
