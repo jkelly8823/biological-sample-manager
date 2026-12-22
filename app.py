@@ -208,7 +208,7 @@ def init():
         c.executescript("""
         CREATE TABLE IF NOT EXISTS studies(
           study_id TEXT PRIMARY KEY COLLATE NOCASE,
-          study_name TEXT NOT NULL, description TEXT DEFAULT '',
+          description TEXT DEFAULT '',
           created_at TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS study_sample_defaults(
           study_id TEXT NOT NULL COLLATE NOCASE,
@@ -222,7 +222,7 @@ def init():
         CREATE TABLE IF NOT EXISTS mice(
           mouse_id TEXT PRIMARY KEY COLLATE NOCASE,
           study_id TEXT NOT NULL COLLATE NOCASE,
-          strain_group TEXT DEFAULT '', notes TEXT DEFAULT '',
+          notes TEXT DEFAULT '',
           naive INTEGER NOT NULL DEFAULT 0 CHECK (naive IN (0, 1)),
           created_at TEXT DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY(study_id) REFERENCES studies(study_id)
@@ -230,11 +230,11 @@ def init():
         CREATE TABLE IF NOT EXISTS organs(
           organ_id INTEGER PRIMARY KEY AUTOINCREMENT,
           organ_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-          detail TEXT DEFAULT '', notes TEXT DEFAULT '');
+          notes TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS fixatives(
           fixative_id INTEGER PRIMARY KEY AUTOINCREMENT,
           fixative_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-          formulation TEXT DEFAULT '', notes TEXT DEFAULT '');
+          notes TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS samples(
           sample_number INTEGER PRIMARY KEY AUTOINCREMENT,
           sample_id TEXT NOT NULL UNIQUE,
@@ -914,16 +914,14 @@ with ts:
     if mode=="Add":
         if st.session_state.pop("reset_new_study_form",False):
             clear_combination_editor("new_study_combinations")
-            for key in ("new_study_id","new_study_name","new_study_description"):
+            for key in ("new_study_id","new_study_description"):
                 st.session_state.pop(key,None)
         study_organs=options("organs","organ_id","organ_name")
         study_fixatives=options("fixatives","fixative_id","fixative_name")
         organ_ids={label:ident for ident,label in study_organs}
         fixative_ids={label:ident for ident,label in study_fixatives}
         with st.container(border=True):
-            a,b=st.columns(2)
-            sid=a.text_input("Study ID *",key="new_study_id")
-            sname=b.text_input("Study name *",key="new_study_name")
+            sid=st.text_input("Study ID *",key="new_study_id")
             desc=st.text_area("Description",key="new_study_description")
             st.caption("Optional standard organ/fixative combinations for this study.")
             defaults=combination_editor(
@@ -934,19 +932,19 @@ with ts:
                 key="submit_new_study")
         if save:
             try:
-                if not sid.strip() or not sname.strip(): raise ValueError("Study ID and name are required.")
+                if not sid.strip(): raise ValueError("Study ID is required.")
                 combinations=combination_ids(defaults,organ_ids,fixative_ids)
                 with db() as c:
-                    c.execute("INSERT INTO studies(study_id,study_name,description) VALUES(?,?,?)",(sid.strip(),sname.strip(),desc.strip()))
+                    c.execute("INSERT INTO studies(study_id,description) VALUES(?,?)",
+                              (sid.strip(),desc.strip()))
                     replace_study_combinations(c,sid.strip(),combinations)
-                    log(c,"CREATE","study",sid,sname)
+                    log(c,"CREATE","study",sid)
                 st.success("Study added.")
                 st.session_state["reset_new_study_form"]=True
                 st.rerun()
             except sqlite3.IntegrityError: st.error("Study ID already exists.")
             except Exception as e: st.error(str(e))
-    study_frame=df("""SELECT s.study_id AS 'Study ID',s.study_name AS 'Study Name',
-                      s.description AS Description,
+    study_frame=df("""SELECT s.study_id AS 'Study ID',s.description AS Description,
                       COALESCE((
                         SELECT group_concat(combination,'; ')
                         FROM (
@@ -960,9 +958,8 @@ with ts:
                       FROM studies s ORDER BY s.study_id ASC""")
     study_frame=category_search_controls(
         study_frame,"studies",[
-            ("Study ID","Study ID","study_id"),
-            ("Study Name","Study Name","study_name")],
-        ["Study ID","Study Name","Description","Standard organ / fixative"],
+            ("Study ID","Study ID","study_id")],
+        ["Study ID","Description","Standard organ / fixative"],
         show_search=mode=="Search")
     st.caption(
         f"{len(study_frame)} matching studies. Select one row to edit or multiple rows to delete.")
@@ -990,8 +987,6 @@ with ts:
             new_study_id=st.text_input(
                 "Study ID *",study_id,disabled=True,
                 key=f"edit_study_id_{study_id}")
-            new_study_name=st.text_input("Study name *",selected["Study Name"],
-                                         key=f"edit_study_name_{study_id}")
             new_description=st.text_area("Description",selected["Description"] or "",
                                          key=f"edit_study_description_{study_id}")
             st.caption("Edit the standard organ/fixative combinations for this study.")
@@ -1010,19 +1005,19 @@ with ts:
             st.session_state["active_record_action"]=None
             st.rerun()
         if save:
-            if not new_study_id.strip() or not new_study_name.strip():
-                st.error("Study ID and name are required.")
+            if not new_study_id.strip():
+                st.error("Study ID is required.")
             else:
                 try:
                     combinations=combination_ids(defaults,organ_ids,fixative_ids)
                     with db() as c:
-                        c.execute("UPDATE studies SET study_id=?,study_name=?,description=? WHERE study_id=?",
-                                  (new_study_id.strip(),new_study_name.strip(),
+                        c.execute("UPDATE studies SET study_id=?,description=? WHERE study_id=?",
+                                  (new_study_id.strip(),
                                    new_description.strip(),study_id))
                         replace_study_combinations(
                             c,new_study_id.strip(),combinations)
                         log(c,"UPDATE","study",study_id,
-                            f"study_id={new_study_id.strip()}; study_name={new_study_name.strip()}")
+                            f"study_id={new_study_id.strip()}")
                     clear_combination_editor(combination_key)
                     st.session_state["active_record_action"]=None
                     st.success("Study updated.")
@@ -1041,7 +1036,6 @@ with tm:
             with st.form("new_mouse",clear_on_submit=True):
                 a,b=st.columns(2)
                 mid=a.text_input("Mouse ID *"); study=b.selectbox("Study *",[x[1] for x in studies])
-                strain=a.text_input("Strain / group")
                 naive=b.checkbox("Naive")
                 note=a.text_area("Notes")
                 save=st.form_submit_button(
@@ -1050,8 +1044,8 @@ with tm:
                 try:
                     if not mid.strip(): raise ValueError("Mouse ID is required.")
                     with db() as c:
-                        c.execute("INSERT INTO mice(mouse_id,study_id,strain_group,notes,naive) VALUES(?,?,?,?,?)",
-                                  (mid.strip(),study,strain,note,int(naive)))
+                        c.execute("INSERT INTO mice(mouse_id,study_id,notes,naive) VALUES(?,?,?,?)",
+                                  (mid.strip(),study,note,int(naive)))
                         log(c,"CREATE","mouse",f"{study} — {mid.strip()}",
                             f"mouse_id={mid.strip()}; study={study}")
                     st.success(f"Mouse linked to {study}."); st.rerun()
@@ -1059,19 +1053,15 @@ with tm:
                     st.error("Mouse ID already exists or the study is invalid.")
                 except Exception as e: st.error(str(e))
     mouse_frame=df("""SELECT m.mouse_id AS 'Mouse ID',m.study_id AS 'Study ID',
-                      s.study_name AS 'Study Name',m.strain_group AS 'Strain / Group',
                       CASE m.naive WHEN 1 THEN 'T' ELSE 'F' END AS 'Naive',m.notes AS Notes
-                      FROM mice m JOIN studies s ON s.study_id=m.study_id
-                      ORDER BY m.mouse_id ASC""")
+                      FROM mice m ORDER BY m.mouse_id ASC""")
     mouse_frame=category_search_controls(
         mouse_frame,"mice",
         [
             ("Mouse ID","Mouse ID","mouse_id"),
             ("Study ID","Study ID","study_id"),
-            ("Study Name","Study Name","study_name"),
-            ("Strain / Group","Strain / Group","strain_group"),
             ("Naive","Naive","naive")],
-        ["Mouse ID","Study ID","Study Name","Strain / Group","Naive","Notes"],
+        ["Mouse ID","Study ID","Naive","Notes"],
         show_search=mode=="Search")
     st.caption(
         f"{len(mouse_frame)} matching mice. Select one row to edit or multiple rows to delete.")
@@ -1097,8 +1087,6 @@ with tm:
             new_study=st.selectbox("Study *",study_choices,
                                    index=study_choices.index(study_id),
                                    key=f"edit_mouse_study_{mouse_id}")
-            new_strain=st.text_input("Strain / group",selected["Strain / Group"] or "",
-                                     key=f"edit_mouse_strain_{mouse_id}")
             new_naive=st.checkbox("Naive",selected["Naive"]=="T",
                                   key=f"edit_mouse_naive_{mouse_id}")
             new_notes=st.text_area("Notes",selected["Notes"] or "",
@@ -1115,10 +1103,10 @@ with tm:
             else:
                 try:
                     with db() as c:
-                        c.execute("""UPDATE mice SET mouse_id=?,study_id=?,strain_group=?,notes=?,naive=?
+                        c.execute("""UPDATE mice SET mouse_id=?,study_id=?,notes=?,naive=?
                                      WHERE mouse_id=?""",
-                                  (new_mouse_id.strip(),new_study,new_strain.strip(),
-                                   new_notes.strip(),int(new_naive),mouse_id))
+                                  (new_mouse_id.strip(),new_study,new_notes.strip(),
+                                   int(new_naive),mouse_id))
                         log(c,"UPDATE","mouse",mouse_id,
                             f"mouse_id={new_mouse_id.strip()}; study={new_study}")
                     st.session_state["active_record_action"]=None
@@ -1133,26 +1121,26 @@ with to:
         width="stretch")
     if mode=="Add":
         with st.form("new_organ",clear_on_submit=True):
-            name=st.text_input("Organ name *"); detail=st.text_input("Anatomical detail"); note=st.text_area("Notes")
+            name=st.text_input("Organ name *"); note=st.text_area("Notes")
             save=st.form_submit_button(
                 "Submit organ",type="primary",use_container_width=True)
         if save:
             try:
                 if not name.strip(): raise ValueError("Organ name is required.")
                 with db() as c:
-                    c.execute("INSERT INTO organs(organ_name,detail,notes) VALUES(?,?,?)",(name.strip(),detail,note))
-                    log(c,"CREATE","organ",name,detail)
+                    c.execute("INSERT INTO organs(organ_name,notes) VALUES(?,?)",
+                              (name.strip(),note))
+                    log(c,"CREATE","organ",name)
                 st.success("Organ added."); st.rerun()
             except sqlite3.IntegrityError: st.error("Organ already exists.")
             except Exception as e: st.error(str(e))
-    odf=df("""SELECT organ_id AS 'Organ ID',organ_name AS Organ,detail AS Detail,
-               notes AS Notes FROM organs ORDER BY organ_id ASC""")
+    odf=df("""SELECT organ_id AS 'Organ ID',organ_name AS Organ,notes AS Notes
+               FROM organs ORDER BY organ_id ASC""")
     odf=category_search_controls(
         odf,"organs",[
             ("Organ ID","Organ ID","organ_id"),
-            ("Organ","Organ","organ_name"),
-            ("Detail","Detail","detail")],
-        ["Organ ID","Organ","Detail","Notes"],show_search=mode=="Search")
+            ("Organ","Organ","organ_name")],
+        ["Organ ID","Organ","Notes"],show_search=mode=="Search")
     st.caption(
         f"{len(odf)} matching organs. Select one row to edit or multiple rows to delete.")
     selected_rows=native_table(odf,"manage_organs")
@@ -1172,8 +1160,6 @@ with to:
         with st.form(f"edit_organ_{organ_id}"):
             new_name=st.text_input("Organ name *",selected["Organ"],
                                    key=f"edit_organ_name_{organ_id}")
-            new_detail=st.text_input("Anatomical detail",selected["Detail"] or "",
-                                     key=f"edit_organ_detail_{organ_id}")
             new_notes=st.text_area("Notes",selected["Notes"] or "",
                                    key=f"edit_organ_notes_{organ_id}")
             save_col,cancel_col,_=st.columns([1,1,3])
@@ -1188,10 +1174,10 @@ with to:
             else:
                 try:
                     with db() as c:
-                        c.execute("UPDATE organs SET organ_name=?,detail=?,notes=? WHERE organ_id=?",
-                                  (new_name.strip(),new_detail.strip(),new_notes.strip(),organ_id))
+                        c.execute("UPDATE organs SET organ_name=?,notes=? WHERE organ_id=?",
+                                  (new_name.strip(),new_notes.strip(),organ_id))
                         log(c,"UPDATE","organ",organ_id,
-                            f"organ_name={new_name.strip()}; detail={new_detail.strip()}")
+                            f"organ_name={new_name.strip()}")
                     st.session_state["active_record_action"]=None
                     st.success("Organ updated.")
                     st.rerun()
@@ -1204,27 +1190,27 @@ with tf:
         width="stretch")
     if mode=="Add":
         with st.form("new_fix",clear_on_submit=True):
-            name=st.text_input("Fixative name *"); formulation=st.text_input("Concentration / formulation"); note=st.text_area("Notes")
+            name=st.text_input("Fixative name *"); note=st.text_area("Notes")
             save=st.form_submit_button(
                 "Submit fixative",type="primary",use_container_width=True)
         if save:
             try:
                 if not name.strip(): raise ValueError("Fixative name is required.")
                 with db() as c:
-                    c.execute("INSERT INTO fixatives(fixative_name,formulation,notes) VALUES(?,?,?)",(name.strip(),formulation,note))
-                    log(c,"CREATE","fixative",name,formulation)
+                    c.execute("INSERT INTO fixatives(fixative_name,notes) VALUES(?,?)",
+                              (name.strip(),note))
+                    log(c,"CREATE","fixative",name)
                 st.success("Fixative added."); st.rerun()
             except sqlite3.IntegrityError: st.error("Fixative already exists.")
             except Exception as e: st.error(str(e))
     fdf=df("""SELECT fixative_id AS 'Fixative ID',fixative_name AS Fixative,
-               formulation AS Formulation,notes AS Notes FROM fixatives
+               notes AS Notes FROM fixatives
                ORDER BY fixative_id ASC""")
     fdf=category_search_controls(
         fdf,"fixatives",[
             ("Fixative ID","Fixative ID","fixative_id"),
-            ("Fixative","Fixative","fixative_name"),
-            ("Formulation","Formulation","formulation")],
-        ["Fixative ID","Fixative","Formulation","Notes"],show_search=mode=="Search")
+            ("Fixative","Fixative","fixative_name")],
+        ["Fixative ID","Fixative","Notes"],show_search=mode=="Search")
     st.caption(
         f"{len(fdf)} matching fixatives. Select one row to edit or multiple rows to delete.")
     selected_rows=native_table(fdf,"manage_fixatives")
@@ -1244,9 +1230,6 @@ with tf:
         with st.form(f"edit_fixative_{fixative_id}"):
             new_name=st.text_input("Fixative name *",selected["Fixative"],
                                    key=f"edit_fixative_name_{fixative_id}")
-            new_formulation=st.text_input("Concentration / formulation",
-                                          selected["Formulation"] or "",
-                                          key=f"edit_fixative_formulation_{fixative_id}")
             new_notes=st.text_area("Notes",selected["Notes"] or "",
                                    key=f"edit_fixative_notes_{fixative_id}")
             save_col,cancel_col,_=st.columns([1,1,3])
@@ -1261,10 +1244,10 @@ with tf:
             else:
                 try:
                     with db() as c:
-                        c.execute("UPDATE fixatives SET fixative_name=?,formulation=?,notes=? WHERE fixative_id=?",
-                                  (new_name.strip(),new_formulation.strip(),new_notes.strip(),fixative_id))
+                        c.execute("UPDATE fixatives SET fixative_name=?,notes=? WHERE fixative_id=?",
+                                  (new_name.strip(),new_notes.strip(),fixative_id))
                         log(c,"UPDATE","fixative",fixative_id,
-                            f"fixative_name={new_name.strip()}; formulation={new_formulation.strip()}")
+                            f"fixative_name={new_name.strip()}")
                     st.session_state["active_record_action"]=None
                     st.success("Fixative updated.")
                     st.rerun()
