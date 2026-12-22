@@ -223,6 +223,7 @@ def init():
           mouse_id TEXT PRIMARY KEY COLLATE NOCASE,
           study_id TEXT NOT NULL COLLATE NOCASE,
           strain_group TEXT DEFAULT '', notes TEXT DEFAULT '',
+          naive INTEGER NOT NULL DEFAULT 0 CHECK (naive IN (0, 1)),
           created_at TEXT DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY(study_id) REFERENCES studies(study_id)
             ON UPDATE CASCADE ON DELETE RESTRICT);
@@ -1040,15 +1041,17 @@ with tm:
             with st.form("new_mouse",clear_on_submit=True):
                 a,b=st.columns(2)
                 mid=a.text_input("Mouse ID *"); study=b.selectbox("Study *",[x[1] for x in studies])
-                strain=a.text_input("Strain / group"); note=b.text_area("Notes")
+                strain=a.text_input("Strain / group")
+                naive=b.checkbox("Naive")
+                note=a.text_area("Notes")
                 save=st.form_submit_button(
                     "Submit mouse",type="primary",use_container_width=True)
             if save:
                 try:
                     if not mid.strip(): raise ValueError("Mouse ID is required.")
                     with db() as c:
-                        c.execute("INSERT INTO mice(mouse_id,study_id,strain_group,notes) VALUES(?,?,?,?)",
-                                  (mid.strip(),study,strain,note))
+                        c.execute("INSERT INTO mice(mouse_id,study_id,strain_group,notes,naive) VALUES(?,?,?,?,?)",
+                                  (mid.strip(),study,strain,note,int(naive)))
                         log(c,"CREATE","mouse",f"{study} — {mid.strip()}",
                             f"mouse_id={mid.strip()}; study={study}")
                     st.success(f"Mouse linked to {study}."); st.rerun()
@@ -1056,7 +1059,8 @@ with tm:
                     st.error("Mouse ID already exists or the study is invalid.")
                 except Exception as e: st.error(str(e))
     mouse_frame=df("""SELECT m.mouse_id AS 'Mouse ID',m.study_id AS 'Study ID',
-                      s.study_name AS 'Study Name',m.strain_group AS 'Strain / Group',m.notes AS Notes
+                      s.study_name AS 'Study Name',m.strain_group AS 'Strain / Group',
+                      CASE m.naive WHEN 1 THEN 'T' ELSE 'F' END AS 'Naive',m.notes AS Notes
                       FROM mice m JOIN studies s ON s.study_id=m.study_id
                       ORDER BY m.mouse_id ASC""")
     mouse_frame=category_search_controls(
@@ -1065,8 +1069,9 @@ with tm:
             ("Mouse ID","Mouse ID","mouse_id"),
             ("Study ID","Study ID","study_id"),
             ("Study Name","Study Name","study_name"),
-            ("Strain / Group","Strain / Group","strain_group")],
-        ["Mouse ID","Study ID","Study Name","Strain / Group","Notes"],
+            ("Strain / Group","Strain / Group","strain_group"),
+            ("Naive","Naive","naive")],
+        ["Mouse ID","Study ID","Study Name","Strain / Group","Naive","Notes"],
         show_search=mode=="Search")
     st.caption(
         f"{len(mouse_frame)} matching mice. Select one row to edit or multiple rows to delete.")
@@ -1094,6 +1099,8 @@ with tm:
                                    key=f"edit_mouse_study_{mouse_id}")
             new_strain=st.text_input("Strain / group",selected["Strain / Group"] or "",
                                      key=f"edit_mouse_strain_{mouse_id}")
+            new_naive=st.checkbox("Naive",selected["Naive"]=="T",
+                                  key=f"edit_mouse_naive_{mouse_id}")
             new_notes=st.text_area("Notes",selected["Notes"] or "",
                                    key=f"edit_mouse_notes_{mouse_id}")
             save_col,cancel_col,_=st.columns([1,1,3])
@@ -1108,10 +1115,10 @@ with tm:
             else:
                 try:
                     with db() as c:
-                        c.execute("""UPDATE mice SET mouse_id=?,study_id=?,strain_group=?,notes=?
+                        c.execute("""UPDATE mice SET mouse_id=?,study_id=?,strain_group=?,notes=?,naive=?
                                      WHERE mouse_id=?""",
                                   (new_mouse_id.strip(),new_study,new_strain.strip(),
-                                   new_notes.strip(),mouse_id))
+                                   new_notes.strip(),int(new_naive),mouse_id))
                         log(c,"UPDATE","mouse",mouse_id,
                             f"mouse_id={new_mouse_id.strip()}; study={new_study}")
                     st.session_state["active_record_action"]=None
